@@ -253,7 +253,7 @@ export function resolveVoice(spec, config = DEFAULT_CONFIG) {
 
   if (!wanted) {
     if (kokoro.length) {
-      const preferred = kokoro.find((v) => v.name === (config.kokoro?.voice || "af_heart")) || kokoro[0];
+      const preferred = kokoro.find((v) => v.name === (config.kokoro?.voice || "am_michael")) || kokoro[0];
       return { ...preferred };
     }
     if (piper.length) return { ...piper[0] };
@@ -281,7 +281,7 @@ export function resolveVoice(spec, config = DEFAULT_CONFIG) {
   }
   if (text === "kokoro") {
     if (!kokoro.length) fail("E_NO_VOICE", "Kokoro is not installed", "run: logic-audio voices --install kokoro");
-    const preferred = kokoro.find((v) => v.name === (config.kokoro?.voice || "af_heart")) || kokoro[0];
+    const preferred = kokoro.find((v) => v.name === (config.kokoro?.voice || "am_michael")) || kokoro[0];
     return { ...preferred };
   }
   if (text.startsWith("espeak:")) {
@@ -415,7 +415,7 @@ export function isKokoroVoiceName(name) {
 
 export async function installKokoroVoice(name, config = DEFAULT_CONFIG, { dir = null, force = false, onProgress = null } = {}) {
   const raw = String(name);
-  const voice = raw.includes(":") ? raw.split(":")[1] : isKokoroVoiceName(raw) ? raw : config.kokoro?.voice || "af_heart";
+  const voice = raw.includes(":") ? raw.split(":")[1] : isKokoroVoiceName(raw) ? raw : config.kokoro?.voice || "am_michael";
   const targetDir = path.join(path.resolve(expandHome(dir || defaultInstallDir(config))), "kokoro");
   ensureDir(targetDir);
   ensureDir(path.join(targetDir, "voices"));

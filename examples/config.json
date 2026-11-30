@@ -18,7 +18,7 @@
   "kokoro": {
     "threads": 4,
     "model": "model_quantized.onnx",
-    "voice": "af_heart"
+    "voice": "am_michael"
   },
 
   // A custom emotion preset; it inherits natural and overrides these keys.
@@ -36,7 +36,7 @@
 
   // Aliases usable as --voice narrator or in @cast.
   "voices": {
-    "narrator": { "model": "af_heart", "rate": 0.95, "pitch": -0.4 },
+    "narrator": { "model": "am_michael", "rate": 0.95, "pitch": -0.4 },
     "host": { "model": "af_bella", "preset": "podcast" },
     "classic": { "model": "en_US-lessac-medium" },
     "british": "espeak:en-gb"

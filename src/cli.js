@@ -796,7 +796,7 @@ COMMANDS.voices = {
         note: "install with: logic-audio voices --install kokoro",
         examples: [
           "kokoro",
-          "kokoro:af_heart",
+          "kokoro:am_michael",
           "en_US-lessac-medium",
           "en_US-amy-medium",
           "en_GB-alba-medium",
@@ -908,8 +908,9 @@ COMMANDS.doctor = {
     if (opts.synth) {
       const work = fs.mkdtempSync(path.join(os.tmpdir(), "logic-audio-doctor-"));
       try {
-        const pick = kokoroVoices[0]
-          ? { engine: "kokoro", voice: kokoroVoices[0].name }
+        const kokoroPick = kokoroVoices.find((v) => v.name === cfg.kokoro?.voice) || kokoroVoices[0];
+        const pick = kokoroPick
+          ? { engine: "kokoro", voice: kokoroPick.name }
           : piperVoices[0]
             ? { engine: "piper", voice: piperVoices[0].name }
             : { engine: "espeak", voice: "en-us" };
@@ -1290,7 +1291,7 @@ ${heading("logic-audio voices")}
   --catalog           Show where voices come from
 
   Install examples:
-  logic-audio voices --install kokoro            # 82M model + af_heart
+  logic-audio voices --install kokoro            # 82M model + am_michael
   logic-audio voices --install kokoro:af_bella
   logic-audio voices --install kokoro
   logic-audio voices --install en_US-lessac-medium

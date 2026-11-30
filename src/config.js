@@ -36,7 +36,7 @@ export const DEFAULT_CONFIG = {
   kokoro: {
     threads: 4,
     model: "model_quantized.onnx",
-    voice: "af_heart",
+    voice: "am_michael",
     language: "en-us",
     timeoutMs: 600000,
   },

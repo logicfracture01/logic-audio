@@ -26,14 +26,14 @@ subtitles, deterministic caching, and pluggable cloud voices.
 
 ## Demo
 
-**[Listen: demo/logic-audio-demo.mp3](demo/logic-audio-demo.mp3)** — 8.8 s,
-Kokoro-82M `af_heart`, `--preset narration`, mastered to −18 LUFS. Rendered on
+**[Listen: demo/logic-audio-demo.mp3](demo/logic-audio-demo.mp3)** — 10.1 s,
+Kokoro-82M `am_michael`, `--preset narration`, mastered to −18 LUFS. Rendered on
 the phone with the command below (the wav source was not committed):
 
 ```sh
 logic-audio say "Logic Audio. [pause 350] Studio grade speech for agents and \
 the terminal. [pause 250] Every line is performed, mastered, and measured, locally." \
-  --engine kokoro --voice af_heart --preset narration \
+  --engine kokoro --voice am_michael --preset narration \
   --format mp3 -o demo/logic-audio-demo.mp3
 ```
 
@@ -123,7 +123,7 @@ Kokoro lives in a `kokoro/` directory under a voice directory
   model_quantized.onnx     # 92 MB, 82M parameters, 24 kHz
   tokenizer.json
   config.json
-  voices/af_heart.bin      # 510 style vectors
+  voices/am_michael.bin    # 510 style vectors
   voices/af_bella.bin
   ...
 ```
@@ -131,7 +131,7 @@ Kokoro lives in a `kokoro/` directory under a voice directory
 Install the model and a voice:
 
 ```sh
-logic-audio voices --install kokoro              # model + af_heart (default)
+logic-audio voices --install kokoro              # model + am_michael (default)
 logic-audio voices --install kokoro:af_bella
 logic-audio voices --install kokoro:bf_emma
 ```
@@ -175,7 +175,7 @@ logic-audio say "Welcome to Logic Audio." -o hello.wav
 
 # choose a specific Kokoro voice and an expressive preset
 logic-audio say "Wait.[pause 700] Did you hear that?" \
-  --voice af_heart --preset whisper --room small -o line.wav
+  --voice am_michael --preset whisper --room small -o line.wav
 
 # long article from stdin, audiobook performance, with subtitles
 cat article.md | logic-audio say -o article.mp3 --preset audiobook --srt
@@ -369,7 +369,7 @@ named values and percentages; volume accepts dB, percentages and named values.
 ```text
 @title The Long Night
 @preset audiobook
-@cast narrator=kokoro:af_heart
+@cast narrator=kokoro:am_michael
 @cast alice=espeak:en-gb
 
 ## Chapter One
@@ -401,7 +401,7 @@ a warning. Cast can also be added on the command line:
 
 ```sh
 logic-audio script story.txt -o story.wav \
-  --cast host=kokoro:af_heart --cast guest=espeak:en-gb --srt
+  --cast host=kokoro:am_michael --cast guest=espeak:en-gb --srt
 ```
 
 Long-form output:
@@ -582,7 +582,7 @@ Useful environment variables:
 ```json
 {
   "native": { "ortPrefix": null, "threads": 2, "timeoutMs": 300000 },
-  "kokoro": { "threads": 4, "model": "model_quantized.onnx", "voice": "af_heart" }
+  "kokoro": { "threads": 4, "model": "model_quantized.onnx", "voice": "am_michael" }
 }
 ```
 
@@ -594,7 +594,7 @@ Useful environment variables:
 ```json
 {
   "voices": {
-    "narrator": { "model": "af_heart", "rate": 0.95, "pitch": -0.5 },
+    "narrator": { "model": "am_michael", "rate": 0.95, "pitch": -0.5 },
     "host": { "model": "en_US-lessac-medium", "preset": "podcast" },
     "british": "espeak:en-gb"
   },
@@ -642,8 +642,8 @@ Every command accepts `--json` and returns one object on stdout:
     "channels": 1,
     "engine": "kokoro",
     "engines": ["kokoro"],
-    "voice": "af_heart",
-    "voices": ["af_heart"],
+    "voice": "am_michael",
+    "voices": ["am_michael"],
     "preset": "narration",
     "mode": "markup",
     "targetLufs": -18,
@@ -661,7 +661,7 @@ Every command accepts `--json` and returns one object on stdout:
         "start": 0,
         "end": 0.793,
         "duration": 0.793,
-        "voice": "af_heart",
+        "voice": "am_michael",
         "engine": "kokoro",
         "rate": 0.94,
         "pitch": -0.4,
