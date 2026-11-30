@@ -37,6 +37,16 @@ the terminal. [pause 250] Every line is performed, mastered, and measured, local
   --format mp3 -o demo/logic-audio-demo.mp3
 ```
 
+**[Stress test: demo/logic-audio-stress.mp3](demo/logic-audio-stress.mp3)** — 19.5 s,
+9 segments, rates from **0.64× to 1.32×**, explicit pauses, dense jargon and
+tongue twisters, rendered with `--threads 2` on the phone:
+
+```sh
+logic-audio say --file demo/stress.txt --engine kokoro --voice am_michael \
+  --preset narration --max-chars 140 --threads 2 \
+  --format mp3 -o demo/logic-audio-stress.mp3
+```
+
 ## Features
 
 - **Own native engine.** `native/la-tts.c` runs ONNX graphs through the ONNX
@@ -265,6 +275,7 @@ Run `logic-audio help say` for the full list. The ones that matter:
 | `--no-cache` | cache on | Bypass the chunk and final cache |
 | `--cache-dir PATH` | auto | Override the cache location |
 | `--max-chars N` | 320 | Longest chunk sent to an engine |
+| `--threads N` | config | Native model threads, `1–16`; lower on a memory-tight phone |
 | `--lexicon PATH` | auto | JSON pronunciation dictionary |
 | `--instructions TEXT` | — | Steer cloud voices (OpenAI) |
 
@@ -587,7 +598,9 @@ Useful environment variables:
 ```
 
 `native.threads` controls the VITS runner; `kokoro.threads` controls Kokoro
-(on a phone, 4 threads is a good balance of speed and memory).
+(on a phone, 4 threads is a good balance of speed and memory). `--threads N`
+overrides both for one run; if Android kills the model on a loaded phone, try
+`--threads 2` (Logic Audio names the signal in the error when this happens).
 
 ### Voice aliases and casting
 

@@ -172,7 +172,11 @@ function runRunner(runner, args, config) {
   if (res.error) fail("E_ENGINE", `native speech runner could not start: ${res.error.message}`, "run: logic-audio doctor");
   if (res.status !== 0) {
     const tail = String(res.stderr || res.stdout || "").trim().split("\n").slice(-6).join("\n");
-    fail("E_ENGINE", `native speech engine failed (exit ${res.status})`, tail || "run with LOGIC_AUDIO_DEBUG=1");
+    const reason = res.signal ? `killed by ${res.signal}` : `exit ${res.status}`;
+    const hint = res.signal
+      ? "the model ran out of memory; lower native/kokoro threads or --max-chars"
+      : tail || "run with LOGIC_AUDIO_DEBUG=1";
+    fail("E_ENGINE", `native speech engine failed (${reason})`, hint);
   }
   return res;
 }

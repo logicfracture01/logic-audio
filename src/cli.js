@@ -259,6 +259,7 @@ const OUTPUT_SPEC = {
   lexicon: { type: "string" },
   instructions: { type: "string" },
   "max-chars": { type: "string" },
+  threads: { type: "string" },
   "cache-dir": { type: "string" },
   text: { alias: "t", type: "string", multi: true },
   file: { type: "string" },
@@ -288,6 +289,11 @@ function commonAudioOpts(opts, config) {
   if (opts.engine) {
     const engines = ["auto", "piper", "native", "kokoro", "espeak", "openai", "elevenlabs", "http"];
     if (!engines.includes(opts.engine)) fail("E_USAGE", `unknown engine "${opts.engine}"`, `use: ${engines.join(", ")}`);
+  }
+  if (opts.threads !== undefined) {
+    const threads = Math.round(checkRange(parseNumber(opts.threads, "threads"), 1, 16, "threads"));
+    config.native = { ...config.native, threads };
+    config.kokoro = { ...config.kokoro, threads };
   }
   const presetName = opts.preset || opts.emotion || opts.style || null;
   if (presetName) getPreset(presetName, config);
@@ -1184,6 +1190,7 @@ ${table(["option", "default", "what it does"], [
   ["--no-cache", "on", "Bypass the chunk/final cache"],
   ["--cache-dir PATH", "auto", "Override cache location"],
   ["--max-chars N", "320", "Longest chunk sent to the engine"],
+  ["--threads N", "config", "Native model threads (1–16); lower on a memory-tight phone"],
   ["--lexicon PATH", "auto", "JSON pronunciation dictionary"],
   ["--instructions TEXT", "—", "Steer cloud voices (e.g. 'warm, close mic')"],
   ["--fade-in SEC", "0", "Fade the final master in"],
