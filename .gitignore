@@ -1,0 +1,21 @@
+# dependencies
+node_modules/
+
+# editor / cache state
+.logic-audio/
+*.logic-audio.json
+!logic-audio.json
+
+# generated speech and scratch audio
+*.wav
+*.mp3
+*.ogg
+*.opus
+*.flac
+!test/fixtures/*.wav
+*.srt
+*.vtt
+
+# OS noise
+.DS_Store
+Thumbs.db

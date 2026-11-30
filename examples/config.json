@@ -1,0 +1,73 @@
+{
+  // Copy to ~/.config/logic-audio/config.json, or to ./logic-audio.json
+  // in a project. Comments and trailing commas are allowed.
+  "preset": "natural",
+  "format": "wav",
+  "sampleRate": 44100,
+  "lufs": -16,
+  "truePeak": -1.5,
+
+  // A custom emotion preset; it inherits natural and overrides these keys.
+  "presets": {
+    "night": {
+      "description": "Quiet late-night narration.",
+      "rate": 0.82,
+      "pitch": -1.5,
+      "volume": -1,
+      "lufs": -21,
+      "room": "small",
+      "paragraphGap": 900
+    }
+  },
+
+  // Aliases usable as --voice narrator or in @cast.
+  "voices": {
+    "narrator": { "model": "en_US-lessac-medium", "rate": 0.95, "pitch": -0.4 },
+    "host": { "model": "en_US-lessac-medium", "preset": "podcast" },
+    "british": "espeak:en-gb"
+  },
+
+  // Default cast for scripts; CLI --cast adds or overrides entries.
+  "cast": {
+    "alice": "narrator",
+    "bob": "british"
+  },
+
+  // Whole-word, case-insensitive pronunciation substitutions.
+  "lexicon": {
+    "Logic Audio": "lojik audio",
+    "API": "A P I",
+    "kubectl": "kube control"
+  },
+
+  // Pi cloud providers. Leave keys in environment variables.
+  "providers": {
+    "openai": {
+      "type": "openai",
+      "baseURL": "https://api.openai.com/v1",
+      "model": "gpt-4o-mini-tts",
+      "voice": "alloy",
+      "apiKeyEnv": "OPENAI_API_KEY"
+    },
+    "elevenlabs": {
+      "type": "elevenlabs",
+      "baseURL": "https://api.elevenlabs.io/v1",
+      "model": "eleven_multilingual_v2",
+      "voice": "21m00Tcm4TlvDq8ikWAM",
+      "apiKeyEnv": "ELEVENLABS_API_KEY",
+      "outputFormat": "mp3_44100_128",
+      "settings": {
+        "stability": 0.45,
+        "similarity_boost": 0.8,
+        "style": 0.15,
+        "use_speaker_boost": true
+      }
+    }
+  },
+
+  "cacheMaxBytes": 536870912,
+  "playback": {
+    "command": "termux-media-player",
+    "wait": false
+  }
+}

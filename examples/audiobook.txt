@@ -1,0 +1,16 @@
+@title The Long Night
+@preset audiobook
+@cast narrator=en_US-lessac-medium
+@cast anna=espeak:en-gb
+
+## Chapter One: The City
+
+narrator: It was a cold night in the city, and the streets were empty.
+anna: [style whisper] Did you hear that?
+narrator: [pause 700] Nothing. Just the wind between the buildings.
+
+## Chapter Two: Morning
+
+narrator: Morning came slowly, grey and quiet.
+anna: I told you it was nothing.
+narrator: [pause 500] But nothing, in this city, rarely stays nothing for long.

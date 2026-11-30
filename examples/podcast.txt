@@ -1,0 +1,16 @@
+@title The Local-First Podcast
+@preset podcast
+@cast host=en_US-lessac-medium
+@cast guest=espeak:en-gb
+
+## Episode 12: Speech on Your Own Machine
+
+host: Welcome back. Today we are talking about text to speech that runs locally.
+guest: [pause 300] No cloud, no per-character bill.
+host: Exactly. The interesting part is not just the voice. It is the control around it.
+guest: Rate, pitch, pauses, room, loudness. The whole chain.
+
+## Closing
+
+host: Thanks for listening. All the examples are in the README.
+guest: See you next time.

@@ -1,0 +1,30 @@
+{
+  "name": "logic-audio",
+  "version": "0.1.0",
+  "description": "Studio-grade text-to-speech for AI agents and the terminal. Local-first, scriptable, zero dependencies.",
+  "type": "module",
+  "bin": {
+    "logic-audio": "./bin/logic-audio.js",
+    "la": "./bin/logic-audio.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node test/smoke.js"
+  },
+  "keywords": [
+    "tts",
+    "text-to-speech",
+    "voice",
+    "speech",
+    "piper",
+    "espeak",
+    "elevenlabs",
+    "ai",
+    "agent",
+    "cli",
+    "audio"
+  ],
+  "license": "MIT"
+}

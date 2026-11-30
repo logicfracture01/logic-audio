@@ -1,0 +1,210 @@
+import { nearest } from "./util.js";
+
+/**
+ * Performance and mastering presets. A preset changes prosody (rate, pitch,
+ * volume, pauses) plus the tone and loudness of the final master.
+ *
+ * `comp`    0..1  amount of gentle bus compression
+ * `presence` dB   boost around 3 kHz (intelligibility)
+ * `bass`     dB   shelf around 180 Hz (warmth)
+ * `room`         ambience: none | small | medium | large
+ * `lowpass`  Hz   0 = off (used by whisper)
+ */
+export const PRESETS = {
+  natural: {
+    description: "Clean, neutral speech. A good default for assistants.",
+    rate: 1,
+    pitch: 0,
+    volume: 0,
+    gap: 150,
+    paragraphGap: 450,
+    lufs: -16,
+    presence: 1,
+    bass: 0,
+    comp: 0.35,
+    deess: true,
+    room: "none",
+    lowpass: 0,
+  },
+  narration: {
+    description: "Measured documentary narration with room to breathe.",
+    rate: 0.94,
+    pitch: -0.4,
+    volume: 0,
+    gap: 240,
+    paragraphGap: 700,
+    lufs: -18,
+    presence: 1.2,
+    bass: 0.5,
+    comp: 0.4,
+    deess: true,
+    room: "small",
+    lowpass: 0,
+  },
+  audiobook: {
+    description: "Slow, warm, long-form reading. Chapters get extra air.",
+    rate: 0.92,
+    pitch: -0.5,
+    volume: 0,
+    gap: 300,
+    paragraphGap: 900,
+    lufs: -18,
+    presence: 0.8,
+    bass: 1,
+    comp: 0.3,
+    deess: true,
+    room: "small",
+    lowpass: 0,
+  },
+  podcast: {
+    description: "Punchy two-host sound, forward and consistent.",
+    rate: 1.02,
+    pitch: 0,
+    volume: 0.5,
+    gap: 160,
+    paragraphGap: 500,
+    lufs: -16,
+    presence: 2,
+    bass: 0.5,
+    comp: 0.6,
+    deess: true,
+    room: "none",
+    lowpass: 0,
+  },
+  news: {
+    description: "Crisp, brisk broadcast delivery.",
+    rate: 1.07,
+    pitch: 0,
+    volume: 0.5,
+    gap: 110,
+    paragraphGap: 380,
+    lufs: -16,
+    presence: 2.2,
+    bass: 0,
+    comp: 0.6,
+    deess: true,
+    room: "none",
+    lowpass: 0,
+  },
+  calm: {
+    description: "Soft and unhurried, for meditation and sleep.",
+    rate: 0.86,
+    pitch: -1,
+    volume: -2,
+    gap: 340,
+    paragraphGap: 1000,
+    lufs: -20,
+    presence: 0.4,
+    bass: 1,
+    comp: 0.15,
+    deess: false,
+    room: "small",
+    lowpass: 12000,
+  },
+  whisper: {
+    description: "Close-mic whisper: airy, quiet, intimate.",
+    rate: 0.9,
+    pitch: -0.5,
+    volume: -6,
+    gap: 220,
+    paragraphGap: 600,
+    lufs: -22,
+    presence: 1.8,
+    bass: -2,
+    comp: 0.2,
+    deess: false,
+    room: "small",
+    lowpass: 9000,
+  },
+  excited: {
+    description: "Upbeat, energetic delivery with shorter pauses.",
+    rate: 1.1,
+    pitch: 1.5,
+    volume: 1,
+    gap: 90,
+    paragraphGap: 300,
+    lufs: -15,
+    presence: 3,
+    bass: 0.5,
+    comp: 0.65,
+    deess: true,
+    room: "none",
+    lowpass: 0,
+  },
+  sad: {
+    description: "Slow, low and reflective.",
+    rate: 0.84,
+    pitch: -2,
+    volume: -1.5,
+    gap: 360,
+    paragraphGap: 1100,
+    lufs: -19,
+    presence: 0.2,
+    bass: 1.5,
+    comp: 0.2,
+    deess: false,
+    room: "medium",
+    lowpass: 11000,
+  },
+  angry: {
+    description: "Tense, loud and compressed.",
+    rate: 1.05,
+    pitch: 0.8,
+    volume: 2,
+    gap: 80,
+    paragraphGap: 260,
+    lufs: -14,
+    presence: 3.5,
+    bass: 0.5,
+    comp: 0.85,
+    deess: true,
+    room: "none",
+    lowpass: 0,
+  },
+  warm: {
+    description: "Friendly, rounded and close.",
+    rate: 0.97,
+    pitch: -0.8,
+    volume: 0,
+    gap: 190,
+    paragraphGap: 520,
+    lufs: -17,
+    presence: 0.7,
+    bass: 2,
+    comp: 0.35,
+    deess: true,
+    room: "small",
+    lowpass: 0,
+  },
+  announcer: {
+    description: "Big, confident, stadium-ready voice.",
+    rate: 1,
+    pitch: -0.5,
+    volume: 1,
+    gap: 120,
+    paragraphGap: 400,
+    lufs: -14,
+    presence: 3,
+    bass: 2,
+    comp: 0.8,
+    deess: true,
+    room: "medium",
+    lowpass: 0,
+  },
+};
+
+export const PRESET_NAMES = Object.keys(PRESETS);
+
+export function getPreset(name, config = {}) {
+  const key = String(name ?? "natural").toLowerCase();
+  const custom = config?.presets?.[key];
+  const builtin = PRESETS[key];
+  if (builtin && custom) return { ...builtin, ...custom, description: custom.description || builtin.description };
+  if (builtin) return builtin;
+  if (custom) return { ...PRESETS.natural, description: "Custom preset from config.", ...custom };
+  const near = nearest(key, [...PRESET_NAMES, ...Object.keys(config?.presets || {})]);
+  const err = new Error(`unknown preset "${name}"${near ? `, did you mean "${near}"?` : ""}`);
+  err.code = "E_USAGE";
+  err.hint = `presets: ${[...PRESET_NAMES, ...Object.keys(config?.presets || {})].join(", ")}`;
+  throw err;
+}
