@@ -1,11 +1,25 @@
 {
   // Copy to ~/.config/logic-audio/config.json, or to ./logic-audio.json
   // in a project. Comments and trailing commas are allowed.
+  "engine": "auto",
   "preset": "natural",
   "format": "wav",
   "sampleRate": 44100,
   "lufs": -16,
   "truePeak": -1.5,
+
+  // The native runner. ortPrefix is only needed when ONNX Runtime is in a
+  // non-standard place.
+  "native": {
+    "threads": 2
+  },
+
+  // Kokoro-82M is the default local voice when installed.
+  "kokoro": {
+    "threads": 4,
+    "model": "model_quantized.onnx",
+    "voice": "af_heart"
+  },
 
   // A custom emotion preset; it inherits natural and overrides these keys.
   "presets": {
@@ -22,8 +36,9 @@
 
   // Aliases usable as --voice narrator or in @cast.
   "voices": {
-    "narrator": { "model": "en_US-lessac-medium", "rate": 0.95, "pitch": -0.4 },
-    "host": { "model": "en_US-lessac-medium", "preset": "podcast" },
+    "narrator": { "model": "af_heart", "rate": 0.95, "pitch": -0.4 },
+    "host": { "model": "af_bella", "preset": "podcast" },
+    "classic": { "model": "en_US-lessac-medium" },
     "british": "espeak:en-gb"
   },
 

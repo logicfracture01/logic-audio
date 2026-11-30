@@ -26,7 +26,8 @@ import {
   voiceDirs,
 } from "./config.js";
 import { PRESETS, PRESET_NAMES, getPreset } from "./presets.js";
-import { listVoices, installVoice, discoverPiper } from "./voices.js";
+import { listVoices, installVoice, discoverPiper, discoverKokoro } from "./voices.js";
+import { nativeStatus } from "./engines/native.js";
 import { synthesizeSpeech } from "./speech.js";
 import { parseScript, mergeChapterItems } from "./script.js";
 import {
@@ -285,7 +286,7 @@ function commonAudioOpts(opts, config) {
     fail("E_USAGE", `room must be none, small, medium or large, got "${opts.room}"`);
   }
   if (opts.engine) {
-    const engines = ["auto", "piper", "espeak", "openai", "elevenlabs", "http"];
+    const engines = ["auto", "piper", "native", "kokoro", "espeak", "openai", "elevenlabs", "http"];
     if (!engines.includes(opts.engine)) fail("E_USAGE", `unknown engine "${opts.engine}"`, `use: ${engines.join(", ")}`);
   }
   const presetName = opts.preset || opts.emotion || opts.style || null;
@@ -772,7 +773,7 @@ COMMANDS.master = {
 };
 
 COMMANDS.voices = {
-  summary: "List installed voices, or install a piper voice",
+  summary: "List installed voices, or install Kokoro/Piper models",
   async run(args) {
     const spec = {
       engine: { type: "string" },
@@ -784,20 +785,30 @@ COMMANDS.voices = {
     };
     const { opts, positional } = parseArgs(args, spec);
     const cfg = config();
-    if (opts.engine && !["auto", "piper", "espeak"].includes(opts.engine)) {
-      fail("E_USAGE", `unknown voice engine "${opts.engine}"`, "use: piper or espeak");
+    if (opts.engine && !["auto", "piper", "native", "kokoro", "espeak"].includes(opts.engine)) {
+      fail("E_USAGE", `unknown voice engine "${opts.engine}"`, "use: kokoro, piper or espeak");
     }
     if (opts.install?.length && positional.length) opts.install.push(...positional);
     if (opts.catalog) {
       const data = {
+        kokoro: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX",
         piper: "https://huggingface.co/rhasspy/piper-voices",
-        note: "install with: logic-audio voices --install en_US-lessac-medium",
-        examples: ["en_US-lessac-medium", "en_US-amy-medium", "en_GB-alba-medium", "de_DE-thorsten-medium", "fr_FR-siwis-medium"],
+        note: "install with: logic-audio voices --install kokoro",
+        examples: [
+          "kokoro",
+          "kokoro:af_heart",
+          "en_US-lessac-medium",
+          "en_US-amy-medium",
+          "en_GB-alba-medium",
+          "de_DE-thorsten-medium",
+          "fr_FR-siwis-medium",
+        ],
       };
       if (!ctx.json) {
         log(kv([
+          ["kokoro catalog", data.kokoro],
           ["piper catalog", data.piper],
-          ["install", "logic-audio voices --install en_US-lessac-medium"],
+          ["install kokoro", "logic-audio voices --install kokoro"],
         ]));
       }
       return data;
@@ -827,10 +838,17 @@ COMMANDS.voices = {
       return { installed };
     }
     const voices = listVoices(cfg, { engine: opts.engine || null });
+    const kokoro = voices.filter((v) => v.engine === "kokoro");
     const piper = voices.filter((v) => v.engine === "piper");
     const espeak = voices.filter((v) => v.engine === "espeak");
     const aliases = voices.filter((v) => v.alias);
     if (!ctx.json) {
+      if (kokoro.length) {
+        log(heading("Kokoro voices (neural, 82M)"));
+        log(table(["name", "language", "model"], kokoro.map((v) => [v.name, v.language, path.basename(v.path)])));
+      } else {
+        log(`  ${c.yellow("Kokoro is not installed")}  ${c.gray("install it: logic-audio voices --install kokoro")}`);
+      }
       if (piper.length) {
         log(heading("Piper voices (neural, offline)"));
         log(table(["name", "language", "quality", "sample rate"], piper.map((v) => [v.name, v.language, v.quality, `${v.sampleRate} Hz`])));
@@ -851,6 +869,7 @@ COMMANDS.voices = {
       }
     }
     return {
+      kokoro,
       piper,
       espeak: opts.engine === "espeak" || opts.all ? espeak : espeak.map((v) => ({ name: v.name, language: v.language })),
       aliases,
@@ -874,10 +893,14 @@ COMMANDS.doctor = {
     const fp = hasFfprobe();
     add("ffprobe", !!fp, fp || "not found", "pkg install ffmpeg");
     const piperVoices = discoverPiper(cfg);
-    add("piper", piperVoices.length > 0, piperVoices.length ? `${piperVoices.length} voice(s)` : "no voices installed", "pkg install piper-tts-cli; logic-audio voices --install en_US-lessac-medium");
+    const kokoroVoices = discoverKokoro(cfg);
+    const native = nativeStatus(cfg);
+    add("native engine", native.ok, native.ok ? `ONNX Runtime at ${native.ort.root}` : native.reason, native.hint || "");
+    add("kokoro", kokoroVoices.length > 0, kokoroVoices.length ? `${kokoroVoices.length} voice(s)` : "no model installed", "logic-audio voices --install kokoro");
+    add("piper", piperVoices.length > 0, piperVoices.length ? `${piperVoices.length} voice(s)` : "no voices installed", "logic-audio voices --install en_US-lessac-medium");
     const espeak = listVoices(cfg, { engine: "espeak" });
     add("espeak", espeak.length > 0, `${espeak.length} voice(s)`, "pkg install espeak-ng");
-    add("local voices", piperVoices.length + espeak.length > 0, `${piperVoices.length} piper, ${espeak.length} espeak`, "install a piper voice or espeak-ng");
+    add("local voices", piperVoices.length + kokoroVoices.length + espeak.length > 0, `${kokoroVoices.length} kokoro, ${piperVoices.length} piper, ${espeak.length} espeak`, "install a local voice or espeak-ng");
     add("playback", hasPlayer(cfg), cfg.playback?.command || "termux-media-player", "pkg install termux-api");
     add("cache", true, new Cache({ enabled: true }).root);
     add("config", fs.existsSync(userConfigPath()), userConfigPath(), "logic-audio config init");
@@ -885,14 +908,19 @@ COMMANDS.doctor = {
     if (opts.synth) {
       const work = fs.mkdtempSync(path.join(os.tmpdir(), "logic-audio-doctor-"));
       try {
+        const pick = kokoroVoices[0]
+          ? { engine: "kokoro", voice: kokoroVoices[0].name }
+          : piperVoices[0]
+            ? { engine: "piper", voice: piperVoices[0].name }
+            : { engine: "espeak", voice: "en-us" };
         const r = await synthesizeSpeech({
           text: "Logic Audio is ready.",
           opts: {
             out: path.join(work, "check.wav"),
             format: "wav",
             cache: false,
-            voice: piperVoices[0]?.name || "en-us",
-            engine: piperVoices[0] ? "piper" : "espeak",
+            voice: pick.voice,
+            engine: pick.engine,
             play: false,
           },
           config: cfg,
@@ -1001,7 +1029,7 @@ COMMANDS.capabilities = {
       version: VERSION,
       description: "Studio-grade TTS for AI agents: local voices, expressive markup, mastering, subtitles.",
       commands: Object.entries(COMMANDS).map(([name, cmd]) => ({ name, summary: cmd.summary })),
-      engines: ["auto", "piper", "espeak", "openai", "elevenlabs"],
+      engines: ["auto", "kokoro", "piper", "native", "espeak", "openai", "elevenlabs"],
       presets: presetNames.map((name) => {
         const p = getPreset(name, cfg);
         return { name, description: p.description, custom: !PRESETS[name] };
@@ -1019,7 +1047,8 @@ COMMANDS.capabilities = {
         "logic-audio say \"Hello.\" -o hello.wav",
         "echo \"Long text\" | logic-audio say -o read.mp3 --preset audiobook --words --srt",
         "logic-audio script story.txt --split-chapters -o chapters/",
-        "logic-audio say \"[voice narrator] [pause 400] Chapter one.\" --engine piper",
+        "logic-audio say \"[voice narrator] [pause 400] Chapter one.\" --engine kokoro",
+        "logic-audio say \"A local neural voice.\" --engine piper",
       ],
     };
     if (!ctx.json) {
@@ -1053,7 +1082,8 @@ function helpText(args) {
   log(banner());
   log(`
   Studio-grade text-to-speech for AI agents and the terminal.
-  Local-first: piper neural voices, eSpeak fallback, pluggable cloud voices.
+  Local neural voices through Logic Audio's own ONNX runner: Kokoro-82M and
+  Piper/VITS, with eSpeak as a fallback and cloud voices when you want them.
   Every utterance is cleaned, de-essed, EQ'd, compressed and loudness-mastered.
 
 ${heading("Commands")}
@@ -1061,7 +1091,7 @@ ${table(["command", "what it does"], [
   ["say [text…]", "Synthesize text to wav/mp3/ogg/flac (the main command)"],
   ["script <file>", "Multi-speaker script / audiobook, optional chapter split"],
   ["master <file>", "Fix and master an existing recording"],
-  ["voices", "List voices, install piper models (--install NAME)"],
+  ["voices", "List voices, install Kokoro/Piper models (--install NAME)"],
   ["doctor", "Check ffmpeg, engines, voices and playback"],
   ["cache", "Stats / prune / clear the synthesis cache"],
   ["config", "Show paths and settings, or create a config"],
@@ -1075,6 +1105,7 @@ ${heading("Examples")}
   echo "A long article…" | logic-audio say -o article.mp3 --preset audiobook --srt
   logic-audio say "One.[pause 600] Two." --voice en_US-lessac-medium --words
   logic-audio script story.txt -o story.wav --cast alice=en_US-amy-medium
+  logic-audio voices --install kokoro
   logic-audio voices --install en_US-lessac-medium
   logic-audio master raw.wav -o clean.wav --lufs -16 --denoise
 
@@ -1117,8 +1148,8 @@ ${table(["option", "default", "what it does"], [
   ["-f, --format FMT", "wav", "wav, mp3, ogg, opus, flac"],
   ["-t, --text TEXT", "—", "Text to speak (repeatable)"],
   ["--file PATH", "stdin", "Read text from a file (- for stdin)"],
-  ["--voice NAME", "first piper", "Piper model, espeak voice, alias, or cloud voice"],
-  ["--engine NAME", "auto", "auto, piper, espeak, openai, elevenlabs, http"],
+  ["--voice NAME", "first local", "Kokoro/Piper model, espeak voice, alias, or cloud voice"],
+  ["--engine NAME", "auto", "auto, kokoro, piper, native, espeak, openai, elevenlabs"],
   ["--provider NAME", "—", "Cloud provider key from config"],
   ["--model NAME", "—", "Cloud model id"],
   ["--preset NAME", "natural", "Performance + mastering preset"],
@@ -1249,27 +1280,29 @@ ${heading("Examples")}
   voices: `${banner()}
 
 ${heading("logic-audio voices")}
-  List installed piper models and eSpeak fallback voices.
+  List installed Kokoro and Piper models, plus eSpeak fallback voices.
 
-  --install NAME      Download a piper voice from the official catalog
+  --install NAME      Download Kokoro (default) or a Piper voice
   --dir DIR           Install into a specific directory
   --force             Re-download an existing voice
-  --engine piper|espeak
+  --engine kokoro|piper|espeak
   --all               List every eSpeak voice
   --catalog           Show where voices come from
 
   Install examples:
+  logic-audio voices --install kokoro            # 82M model + af_heart
+  logic-audio voices --install kokoro:af_bella
+  logic-audio voices --install kokoro
   logic-audio voices --install en_US-lessac-medium
-  logic-audio voices --install en_US-amy-medium de_DE-thorsten-medium
 
   Models are found in PIPER_VOICE_PATH, ~/voices, ~/.local/share/piper,
-  ./voices and ./piper-voices.`,
+  ./voices and ./piper-voices. Kokoro lives in a kokoro/ subdirectory.`,
 
   doctor: `${banner()}
 
 ${heading("logic-audio doctor")}
-  Checks Node, ffmpeg/ffprobe, piper, eSpeak, playback and cache.
-  Add --synth to run a real one-line synthesis test.`,
+  Checks Node, ffmpeg/ffprobe, the native ONNX runner, Kokoro, Piper,
+  eSpeak, playback and cache. Add --synth for a real synthesis test.`,
 
   cache: `${banner()}
 

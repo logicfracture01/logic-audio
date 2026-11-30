@@ -69,13 +69,13 @@ export function resolveEngineVoice(opts, config) {
 
   let engine = hint || voice.engine;
   if (engine === "auto") engine = voice.engine;
+  if (engine === "native") engine = "piper";
 
   if (engine !== voice.engine) {
     if (engine === "piper") {
-      if (!voice.path) {
-        const piperName = opts.voice && !opts.voice.includes(":") ? opts.voice : voice.name;
-        voice = resolveVoice(`piper:${piperName}`, config);
-      }
+      voice = resolveVoice({ engine: "piper" }, config);
+    } else if (engine === "kokoro") {
+      voice = resolveVoice({ engine: "kokoro" }, config);
     } else if (engine === "espeak") {
       const name = voice.engine === "espeak" ? voice.name : config.espeak?.voice || "en-us";
       voice = { engine: "espeak", name, language: name, sampleRate: 22050 };

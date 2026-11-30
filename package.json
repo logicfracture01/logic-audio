@@ -1,7 +1,7 @@
 {
   "name": "logic-audio",
-  "version": "0.1.0",
-  "description": "Studio-grade text-to-speech for AI agents and the terminal. Local-first, scriptable, zero dependencies.",
+  "version": "0.2.0",
+  "description": "Studio-grade text-to-speech for AI agents: own ONNX runner, Kokoro and Piper voices, performance markup, mastering, scripts and JSON timings.",
   "type": "module",
   "bin": {
     "logic-audio": "./bin/logic-audio.js",
@@ -18,7 +18,10 @@
     "text-to-speech",
     "voice",
     "speech",
+    "kokoro",
     "piper",
+    "onnxruntime",
+    "vits",
     "espeak",
     "elevenlabs",
     "ai",

@@ -25,6 +25,21 @@ export const DEFAULT_CONFIG = {
   internalRate: 44100,
   maxChunkChars: 320,
   voiceDirs: ["~/voices", "~/.local/share/piper", "./voices", "./piper-voices"],
+  native: {
+    // ONNX Runtime is the only native dependency. Point this at a directory
+    // containing include/onnxruntime and lib/libonnxruntime.so if it is not
+    // in the usual places.
+    ortPrefix: null,
+    threads: 2,
+    timeoutMs: 300000,
+  },
+  kokoro: {
+    threads: 4,
+    model: "model_quantized.onnx",
+    voice: "af_heart",
+    language: "en-us",
+    timeoutMs: 600000,
+  },
   piper: {
     binary: "piper",
     timeoutMs: 180000,
@@ -181,8 +196,8 @@ export function validateConfig(config) {
   if (!formats.includes(config.format)) {
     fail("E_CONFIG", `format "${config.format}" is not supported`, `choose one of: ${formats.join(", ")}`);
   }
-  if (!["auto", "piper", "espeak", "openai", "elevenlabs", "http"].includes(config.engine)) {
-    fail("E_CONFIG", `engine "${config.engine}" is not known`, "use: auto, piper, espeak, openai, elevenlabs, http");
+  if (!["auto", "piper", "native", "kokoro", "espeak", "openai", "elevenlabs", "http"].includes(config.engine)) {
+    fail("E_CONFIG", `engine "${config.engine}" is not known`, "use: auto, kokoro, piper, espeak, openai, elevenlabs, http");
   }
   return config;
 }

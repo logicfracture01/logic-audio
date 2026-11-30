@@ -9,6 +9,20 @@ import { voiceDirs, espeakBinary, DEFAULT_CONFIG } from "./config.js";
 
 let piperCache = null;
 let espeakCache = null;
+let kokoroCache = null;
+
+const KOKORO_BASE = "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/main";
+const KOKORO_LANG = {
+  af: "en-us", am: "en-us",
+  bf: "en-gb", bm: "en-gb",
+  ef: "es", em: "es",
+  ff: "fr",
+  hf: "hi", hm: "hi",
+  if: "it", im: "it",
+  jf: "ja", jm: "ja",
+  pf: "pt-br", pm: "pt-br",
+  zf: "zh", zm: "zh",
+};
 
 function walkOnnx(dir, depth = 0, out = []) {
   if (depth > 4) return out;
@@ -58,6 +72,76 @@ export function discoverPiper(config = DEFAULT_CONFIG, { fresh = false } = {}) {
   return piperCache;
 }
 
+export function discoverKokoro(config = DEFAULT_CONFIG, { fresh = false } = {}) {
+  if (kokoroCache && !fresh) return kokoroCache;
+  const found = [];
+  const seenModels = new Set();
+
+  const consider = (dir) => {
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const models = entries
+      .filter((e) => e.isFile() && /\.onnx$/i.test(e.name) && /^(model|kokoro)/i.test(e.name))
+      .map((e) => e.name);
+    for (const modelName of models) {
+      const model = path.join(dir, modelName);
+      if (seenModels.has(model)) continue;
+      seenModels.add(model);
+      const voicesDir = path.join(dir, "voices");
+      let files = [];
+      try {
+        files = fs.readdirSync(voicesDir).filter((f) => /\.(bin|pt)$/i.test(f));
+      } catch {
+        files = entries.filter((e) => e.isFile() && /\.(bin|pt)$/i.test(e.name)).map((e) => e.name);
+      }
+      files = files.filter((f) => !/^model/i.test(f)).sort();
+      if (!files.length) {
+        found.push({
+          engine: "kokoro",
+          name: "default",
+          path: model,
+          stylePath: null,
+          sampleRate: 24000,
+          language: config.kokoro?.language || "en-us",
+          quality: "82M",
+        });
+        continue;
+      }
+      for (const file of files) {
+        const name = file.replace(/\.(bin|pt)$/i, "");
+        const inVoicesDir = fs.existsSync(path.join(voicesDir, file));
+        found.push({
+          engine: "kokoro",
+          name,
+          path: model,
+          stylePath: inVoicesDir ? path.join(voicesDir, file) : path.join(dir, file),
+          sampleRate: 24000,
+          language: KOKORO_LANG[name.split("_")[0]] || config.kokoro?.language || "en-us",
+          quality: "82M",
+        });
+      }
+    }
+  };
+
+  for (const dir of voiceDirs(config)) {
+    consider(path.join(dir, "kokoro"));
+    consider(dir);
+  }
+
+  const best = new Map();
+  for (const voice of found) {
+    const previous = best.get(voice.name);
+    if (!previous) best.set(voice.name, voice);
+    else if (/quant|q8|uint8/i.test(voice.path) && !/quant|q8|uint8/i.test(previous.path)) best.set(voice.name, voice);
+  }
+  kokoroCache = [...best.values()].sort((a, b) => a.name.localeCompare(b.name));
+  return kokoroCache;
+}
+
 export function discoverEspeak(config = DEFAULT_CONFIG, { fresh = false } = {}) {
   if (espeakCache && !fresh) return espeakCache;
   const bin = espeakBinary(config);
@@ -99,11 +183,12 @@ export function listVoices(config = DEFAULT_CONFIG, { engine = null } = {}) {
       quality: "alias",
     };
   });
-  let voices = [...discoverPiper(config), ...discoverEspeak(config), ...aliases];
-  if (engine && engine !== "alias") voices = voices.filter((v) => v.engine === engine);
+  let voices = [...discoverKokoro(config), ...discoverPiper(config), ...discoverEspeak(config), ...aliases];
+  if (engine && engine !== "alias") voices = voices.filter((v) => v.engine === engine || (engine === "native" && v.engine === "piper"));
+  const order = { kokoro: 0, piper: 1, espeak: 2 };
   return voices.sort((a, b) => {
     if (a.alias !== b.alias) return a.alias ? 1 : -1;
-    if (a.engine !== b.engine) return a.engine === "piper" ? -1 : 1;
+    if (a.engine !== b.engine) return (order[a.engine] ?? 3) - (order[b.engine] ?? 3);
     return a.name.localeCompare(b.name);
   });
 }
@@ -135,6 +220,7 @@ function normalizeSpec(spec) {
  */
 export function resolveVoice(spec, config = DEFAULT_CONFIG) {
   const piper = discoverPiper(config);
+  const kokoro = discoverKokoro(config);
   const espeak = discoverEspeak(config);
   const wanted = spec ?? config.voice ?? null;
 
@@ -145,10 +231,17 @@ export function resolveVoice(spec, config = DEFAULT_CONFIG) {
       if (!fileExists(p)) fail("E_NOT_FOUND", `voice model not found: ${p}`);
       return piperVoiceFromPath(p, s);
     }
-    const engine = s.engine || inferEngine(s.model || s.voice || s.name, piper, espeak);
-    if (engine === "piper") {
-      const match = piper.find((v) => v.name === s.model || v.name === s.name || v.path === s.model);
-      if (!match) fail("E_NO_VOICE", `piper voice "${s.model || s.name}" is not installed`, "run: logic-audio voices --install <name>");
+    const engine = s.engine || inferEngine(s.model || s.voice || s.name, piper, espeak, kokoro);
+    if (engine === "kokoro") {
+      const wanted = s.model || s.name || s.voice;
+      const match = kokoro.find((v) => v.name === wanted) || (wanted ? null : kokoro[0]);
+      if (!match) fail("E_NO_VOICE", `Kokoro voice "${wanted || ""}" is not installed`, "run: logic-audio voices --install kokoro");
+      return applyOverrides(match, s);
+    }
+    if (engine === "piper" || engine === "native") {
+      const wanted = s.model || s.name || s.voice;
+      const match = piper.find((v) => v.name === wanted || v.path === wanted) || (wanted ? null : piper[0]);
+      if (!match) fail("E_NO_VOICE", `piper voice "${wanted || ""}" is not installed`, "run: logic-audio voices --install <name>");
       return applyOverrides(match, s);
     }
     if (engine === "espeak") {
@@ -159,6 +252,10 @@ export function resolveVoice(spec, config = DEFAULT_CONFIG) {
   }
 
   if (!wanted) {
+    if (kokoro.length) {
+      const preferred = kokoro.find((v) => v.name === (config.kokoro?.voice || "af_heart")) || kokoro[0];
+      return { ...preferred };
+    }
     if (piper.length) return { ...piper[0] };
     if (espeak.length) {
       const name = config.espeak?.voice || espeak.find((v) => v.name === "en")?.name || espeak[0].name;
@@ -176,6 +273,17 @@ export function resolveVoice(spec, config = DEFAULT_CONFIG) {
     if (!match) fail("E_NO_VOICE", `piper voice "${name}" is not installed`, `run: logic-audio voices --install ${name}`);
     return { ...match };
   }
+  if (text.startsWith("kokoro:")) {
+    const name = text.slice(7);
+    const match = kokoro.find((v) => v.name === name) || (!name ? kokoro[0] : null);
+    if (!match) fail("E_NO_VOICE", `Kokoro voice "${name}" is not installed`, "run: logic-audio voices --install kokoro");
+    return { ...match };
+  }
+  if (text === "kokoro") {
+    if (!kokoro.length) fail("E_NO_VOICE", "Kokoro is not installed", "run: logic-audio voices --install kokoro");
+    const preferred = kokoro.find((v) => v.name === (config.kokoro?.voice || "af_heart")) || kokoro[0];
+    return { ...preferred };
+  }
   if (text.startsWith("espeak:")) {
     const name = text.slice(7);
     return { engine: "espeak", name, sampleRate: 22050, language: name };
@@ -189,6 +297,9 @@ export function resolveVoice(spec, config = DEFAULT_CONFIG) {
     if (fileExists(p)) return piperVoiceFromPath(p, {});
   }
 
+  const kokoroMatch = kokoro.find((v) => v.name === text);
+  if (kokoroMatch) return { ...kokoroMatch };
+
   const piperMatch = piper.find((v) => v.name === text);
   if (piperMatch) return { ...piperMatch };
 
@@ -201,7 +312,7 @@ export function resolveVoice(spec, config = DEFAULT_CONFIG) {
     return { engine: "espeak", name: text.toLowerCase(), sampleRate: 22050, language: text.toLowerCase() };
   }
 
-  const names = [...piper.map((v) => v.name), ...espeak.map((v) => v.name)];
+  const names = [...kokoro.map((v) => v.name), ...piper.map((v) => v.name), ...espeak.map((v) => v.name)];
   const near = nearest(text, names);
   fail(
     "E_NO_VOICE",
@@ -210,12 +321,13 @@ export function resolveVoice(spec, config = DEFAULT_CONFIG) {
   );
 }
 
-function inferEngine(name, piper, espeak) {
-  if (!name) return piper.length ? "piper" : "espeak";
+function inferEngine(name, piper, espeak, kokoro = []) {
+  if (!name) return kokoro.length ? "kokoro" : piper.length ? "piper" : "espeak";
+  if (kokoro.some((v) => v.name === name)) return "kokoro";
   if (piper.some((v) => v.name === name)) return "piper";
   if (espeak.some((v) => v.name === name)) return "espeak";
   if (/^[a-z]{2}(-[a-z]{2,4})?$/i.test(name)) return "espeak";
-  return "piper";
+  return piper.length ? "piper" : kokoro.length ? "kokoro" : "espeak";
 }
 
 function piperVoiceFromPath(p, extra = {}) {
@@ -254,6 +366,7 @@ function applyOverrides(voice, spec) {
 
 export function voiceKey(voice) {
   let mtime = 0;
+  let styleMtime = 0;
   if (voice.path) {
     try {
       mtime = fs.statSync(voice.path).mtimeMs;
@@ -261,7 +374,23 @@ export function voiceKey(voice) {
       /* ignore */
     }
   }
-  return hash(voice.engine, voice.name || "", voice.model || "", voice.path || "", String(mtime), voice.language || "");
+  if (voice.stylePath) {
+    try {
+      styleMtime = fs.statSync(voice.stylePath).mtimeMs;
+    } catch {
+      /* ignore */
+    }
+  }
+  return hash(
+    voice.engine,
+    voice.name || "",
+    voice.model || "",
+    voice.path || "",
+    voice.stylePath || "",
+    String(mtime),
+    String(styleMtime),
+    voice.language || ""
+  );
 }
 
 export function defaultInstallDir(config) {
@@ -280,7 +409,47 @@ export function voiceUrl(name) {
   return `https://huggingface.co/rhasspy/piper-voices/resolve/main/${lang}/${locale}/${speaker}/${quality}/${name}.onnx?download=true`;
 }
 
+export function isKokoroVoiceName(name) {
+  return /^(af|am|bf|bm|ef|em|ff|hf|hm|if|im|jf|jm|pf|pm|zf|zm)_[a-z0-9]+$/i.test(String(name));
+}
+
+export async function installKokoroVoice(name, config = DEFAULT_CONFIG, { dir = null, force = false, onProgress = null } = {}) {
+  const raw = String(name);
+  const voice = raw.includes(":") ? raw.split(":")[1] : isKokoroVoiceName(raw) ? raw : config.kokoro?.voice || "af_heart";
+  const targetDir = path.join(path.resolve(expandHome(dir || defaultInstallDir(config))), "kokoro");
+  ensureDir(targetDir);
+  ensureDir(path.join(targetDir, "voices"));
+
+  const files = [];
+  let skipped = true;
+  const fetchFile = async (url, dest) => {
+    if (fileExists(dest) && !force) return;
+    skipped = false;
+    await download(url, dest, onProgress);
+    files.push(dest);
+  };
+
+  await fetchFile(`${KOKORO_BASE}/onnx/model_quantized.onnx`, path.join(targetDir, "model_quantized.onnx"));
+  await fetchFile(`${KOKORO_BASE}/tokenizer.json`, path.join(targetDir, "tokenizer.json"));
+  await fetchFile(`${KOKORO_BASE}/config.json`, path.join(targetDir, "config.json"));
+  await fetchFile(`${KOKORO_BASE}/voices/${voice}.bin`, path.join(targetDir, "voices", `${voice}.bin`));
+
+  kokoroCache = null;
+  return {
+    name: voice,
+    dir: targetDir,
+    files: [
+      path.join(targetDir, "model_quantized.onnx"),
+      path.join(targetDir, "voices", `${voice}.bin`),
+    ],
+    skipped,
+  };
+}
+
 export async function installVoice(name, config = DEFAULT_CONFIG, { dir = null, force = false, onProgress = null } = {}) {
+  if (String(name) === "kokoro" || String(name).startsWith("kokoro:") || isKokoroVoiceName(name)) {
+    return installKokoroVoice(name, config, { dir, force, onProgress });
+  }
   const targetDir = path.resolve(expandHome(dir || defaultInstallDir(config)));
   ensureDir(targetDir);
 

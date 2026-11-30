@@ -4,6 +4,7 @@
  *
  *   node test/smoke.js
  *   LA_TEST_PIPER=1 node test/smoke.js     # also synthesize one piper line
+ *   LA_TEST_KOKORO=1 node test/smoke.js    # also synthesize one Kokoro line
  *
  * Audio tests need ffmpeg and espeak-ng on PATH. If they are missing the
  * non-audio checks still run and the script says what was skipped.
@@ -44,6 +45,21 @@ const env = {
   NO_COLOR: "1",
 };
 if (realVoiceDir) env.PIPER_VOICE_PATH = realVoiceDir;
+
+// The suite overrides HOME, so point the native runner at the machine's real
+// ONNX Runtime when one is installed (only needed by the opt-in engine tests).
+const realOrt = [
+  process.env.LOGIC_AUDIO_ORT_PREFIX,
+  path.join(os.homedir(), ".local", "ort"),
+  process.env.PREFIX,
+].find((root) => {
+  if (!root) return false;
+  return (
+    fs.existsSync(path.join(root, "include", "onnxruntime", "onnxruntime_c_api.h")) ||
+    fs.existsSync(path.join(root, "include", "onnxruntime_c_api.h"))
+  );
+});
+if (realOrt) env.LOGIC_AUDIO_ORT_PREFIX = realOrt;
 
 const has = (cmd) => spawnSync("sh", ["-c", `command -v ${cmd}`], { encoding: "utf8" }).status === 0;
 const canAudio = has("ffmpeg") && has("ffprobe") && has("espeak-ng");
@@ -201,6 +217,7 @@ test("config path/init/show", () => {
 test("voices --json", () => {
   const { body, status } = json(["voices"]);
   equal(status, 0);
+  assert(Array.isArray(body.data.kokoro), "kokoro list");
   assert(Array.isArray(body.data.piper), "piper list");
   assert(Array.isArray(body.data.espeak), "espeak list");
   assert(Array.isArray(body.data.dirs), "voice dirs");
@@ -477,6 +494,22 @@ if (!canAudio) {
     });
   } else {
     skip("piper synthesis", "set LA_TEST_PIPER=1 to enable");
+  }
+
+  if (process.env.LA_TEST_KOKORO === "1") {
+    test("kokoro synthesizes through the native ONNX runner", () => {
+      const out = path.join(work, "kokoro.wav");
+      const { body, status } = json(["say", "A local Kokoro voice.", "--engine", "kokoro", "--voice", "af_heart", "--no-cache", "-o", out]);
+      equal(status, 0, "exit code");
+      equal(body.data.engine, "kokoro");
+      equal(body.data.voice, "af_heart");
+      // The mastered export is always the internal 44.1 kHz mono pipeline.
+      equal(body.data.sampleRate, 44100);
+      assert(body.data.duration > 0.5, "duration");
+      exists(out);
+    });
+  } else {
+    skip("kokoro synthesis", "set LA_TEST_KOKORO=1 to enable");
   }
 }
 
