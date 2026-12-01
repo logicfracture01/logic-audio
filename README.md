@@ -135,13 +135,19 @@ Kokoro lives in a `kokoro/` directory under a voice directory
 
 ```text
 ~/voices/kokoro/
-  model_quantized.onnx     # 92 MB, 82M parameters, 24 kHz
+  model_q8f16.onnx        # 86 MB, 82M parameters, 24 kHz (default)
   tokenizer.json
   config.json
   voices/am_michael.bin    # 510 style vectors
   voices/af_bella.bin
   ...
 ```
+
+`model_q8f16.onnx` is the default: it is the 8-bit weight / fp16
+activation graph, which sounds cleaner than the older int8 graph without
+the memory cost of full fp16. Drop `model_fp16.onnx` or `model.onnx` into
+the same directory and Logic Audio will prefer it automatically; select a
+specific file with `kokoro.model` in the config.
 
 Install the model and a voice:
 
@@ -452,7 +458,7 @@ apps. It and `--split-chapters` are mutually exclusive.
 
 | Engine | Model | Rate | Notes |
 | --- | --- | --- | --- |
-| `kokoro` | Kokoro-82M, int8 | 24 kHz | Best local quality; 50+ voices; ~13 s per sentence on a phone |
+| `kokoro` | Kokoro-82M, q8f16 | 24 kHz | Best local quality; 50+ voices; ~13 s per sentence on a phone |
 | `piper` / `native` | Piper VITS | 22.05/44.1 kHz | Tiny and private; quality depends on the voice |
 | `espeak` | eSpeak-ng | 22.05 kHz | Instant, robotic fallback |
 | `openai` | `gpt-4o-mini-tts` etc. | provider | Cloud; supports `--instructions` |
@@ -618,7 +624,7 @@ Useful environment variables:
 ```json
 {
   "native": { "ortPrefix": null, "threads": 2, "timeoutMs": 300000 },
-  "kokoro": { "threads": 4, "model": "model_quantized.onnx", "voice": "am_michael" }
+  "kokoro": { "threads": 4, "model": "model_q8f16.onnx", "voice": "am_michael" }
 }
 ```
 

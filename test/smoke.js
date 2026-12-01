@@ -15,6 +15,8 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { kokoroGroups } from "../src/engines/native.js";
+import { DEFAULT_CONFIG } from "../src/config.js";
+import { discoverKokoro } from "../src/voices.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
@@ -264,6 +266,22 @@ test("kokoro tokens keep word separators and the style row matches the ONNX conv
   equal(JSON.stringify(ids), JSON.stringify([0, 43, 44, 16, 43, 44, 0]), "boundary + space + phoneme ids");
   // kokoro-js indexes the style vector at input_ids length - 2.
   equal(ids.length - 2, 5, "style row");
+});
+
+test("kokoro discovery honours kokoro.model, then graph fidelity", () => {
+  const base = path.join(work, "kokoro-pick");
+  const dir = path.join(base, "kokoro");
+  fs.mkdirSync(path.join(dir, "voices"), { recursive: true });
+  for (const model of ["model_quantized.onnx", "model_q8f16.onnx", "model_fp16.onnx"]) {
+    fs.writeFileSync(path.join(dir, model), "");
+  }
+  fs.writeFileSync(path.join(dir, "voices", "zz_test.bin"), "");
+  const cfg = { ...DEFAULT_CONFIG, voiceDirs: [base], kokoro: { ...DEFAULT_CONFIG.kokoro, model: "model_q8f16.onnx" } };
+  const picked = discoverKokoro(cfg, { fresh: true }).find((v) => v.name === "zz_test");
+  assert(picked && picked.path.endsWith("model_q8f16.onnx"), "configured graph wins");
+  const fallback = discoverKokoro({ ...cfg, kokoro: { ...cfg.kokoro, model: "model_missing.onnx" } }, { fresh: true })
+    .find((v) => v.name === "zz_test");
+  assert(fallback && fallback.path.endsWith("model_fp16.onnx"), "highest fidelity fallback");
 });
 
 test("voices --install --dry-run downloads nothing", () => {  const { body, status } = json(["voices", "--install", "en_US-lessac-medium", "--dry-run"]);

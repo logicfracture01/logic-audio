@@ -135,8 +135,10 @@ export function discoverKokoro(config = DEFAULT_CONFIG, { fresh = false } = {}) 
 
   // Prefer the highest-fidelity graph when several variants sit in the same
   // directory. int8 weights are small, but they are the grainiest option.
+  const preferred = path.basename(String(config.kokoro?.model || "")).toLowerCase();
   const rank = (file) => {
     const name = path.basename(file).toLowerCase();
+    if (preferred && name === preferred) return -1;
     if (/^model\.onnx$/.test(name)) return 0;
     if (/fp16/.test(name) && !/q\d|uint8|quant/.test(name)) return 1;
     if (/q8f16/.test(name)) return 2;
@@ -450,7 +452,10 @@ export async function installKokoroVoice(name, config = DEFAULT_CONFIG, { dir = 
     if (info) checksums.push({ file: dest, ...info });
   };
 
-  await fetchFile(`${KOKORO_BASE}/onnx/model_quantized.onnx`, path.join(targetDir, "model_quantized.onnx"));
+  const modelName = /^model[\w.-]*\.onnx$/i.test(path.basename(String(config.kokoro?.model || "")))
+    ? path.basename(config.kokoro.model)
+    : "model_q8f16.onnx";
+  await fetchFile(`${KOKORO_BASE}/onnx/${modelName}`, path.join(targetDir, modelName));
   await fetchFile(`${KOKORO_BASE}/tokenizer.json`, path.join(targetDir, "tokenizer.json"));
   await fetchFile(`${KOKORO_BASE}/config.json`, path.join(targetDir, "config.json"));
   await fetchFile(`${KOKORO_BASE}/voices/${voice}.bin`, path.join(targetDir, "voices", `${voice}.bin`));
@@ -460,7 +465,7 @@ export async function installKokoroVoice(name, config = DEFAULT_CONFIG, { dir = 
     name: voice,
     dir: targetDir,
     files: [
-      path.join(targetDir, "model_quantized.onnx"),
+      path.join(targetDir, modelName),
       path.join(targetDir, "voices", `${voice}.bin`),
     ],
     checksums,
