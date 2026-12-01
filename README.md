@@ -163,6 +163,30 @@ catalog. A voice is `kokoro:NAME` or just `NAME`; the language is inferred from
 the prefix (`af`/`am` = en-US, `bf`/`bm` = en-GB, `ef`/`em` = es, `ff` = fr,
 `hf`/`hm` = hi, `if`/`im` = it, `jf`/`jm` = ja, `pf`/`pm` = pt-BR, `zf`/`zm` = zh).
 
+### Bundled model files
+
+The repository also carries the full-precision Kokoro graph, its tokenizer and
+the default voices, so a checkout is usable without a download step:
+
+```text
+models/kokoro/model.onnx        # 311 MiB, fp32 (stored with Git LFS)
+models/kokoro/tokenizer.json
+models/kokoro/config.json
+models/kokoro/voices/am_michael.bin
+models/kokoro/voices/af_heart.bin
+...
+```
+
+`model.onnx` uses Git LFS: run `git lfs install` once, then clone normally.
+Point the CLI at the checkout with:
+
+```sh
+PIPER_VOICE_PATH="$PWD/models" logic-audio say "Hello" --engine kokoro --voice am_michael
+```
+
+That graph is full precision and needs a lot of RAM; the phone-friendly
+default is still `model_quantized.onnx` under `~/voices`.
+
 Piper models live in the same directories and use `locale-speaker-quality`
 names:
 
