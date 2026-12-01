@@ -26,24 +26,24 @@ subtitles, deterministic caching, and pluggable cloud voices.
 
 ## Demo
 
-**[Listen: demo/logic-audio-demo.mp3](demo/logic-audio-demo.mp3)** — 10.1 s,
-Kokoro-82M `am_michael`, `--preset narration`, mastered to −18 LUFS. Rendered on
-the phone with the command below (the wav source was not committed):
+**[Listen: demo/logic-audio-demo.mp3](demo/logic-audio-demo.mp3)** — 7.7 s,
+Kokoro-82M `am_michael`, `--preset narration`, mastered to −18.2 LUFS. Rendered
+on the phone with the command below (the wav source was not committed):
 
 ```sh
 logic-audio say "Logic Audio. [pause 350] Studio grade speech for agents and \
 the terminal. [pause 250] Every line is performed, mastered, and measured, locally." \
-  --engine kokoro --voice am_michael --preset narration \
+  --engine kokoro --voice am_michael --preset narration --max-chars 80 --threads 2 \
   --format mp3 -o demo/logic-audio-demo.mp3
 ```
 
-**[Stress test: demo/logic-audio-stress.mp3](demo/logic-audio-stress.mp3)** — 19.5 s,
-9 segments, rates from **0.64× to 1.32×**, explicit pauses, dense jargon and
+**[Stress test: demo/logic-audio-stress.mp3](demo/logic-audio-stress.mp3)** — 54.2 s,
+14 segments, rates from **0.64× to 1.32×**, explicit pauses, dense jargon and
 tongue twisters, rendered with `--threads 2` on the phone:
 
 ```sh
 logic-audio say --file demo/stress.txt --engine kokoro --voice am_michael \
-  --preset narration --max-chars 140 --threads 2 \
+  --preset narration --max-chars 80 --threads 2 \
   --format mp3 -o demo/logic-audio-stress.mp3
 ```
 

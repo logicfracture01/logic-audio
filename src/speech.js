@@ -239,7 +239,7 @@ function prepareItems(items, opts, config, resolution, lexicon) {
   const flush = () => {
     if (!group) return;
     group.key = hash(
-      "v1",
+      "v2",
       group.engine,
       voiceKey(group.voice),
       group.text,
@@ -434,7 +434,7 @@ export async function synthesizeSpeech({ text, items: inputItems, opts = {}, con
   }
 
   const finalKey = hash(
-    "final-v1",
+    "final-v2",
     prepared.map((p) => p.key).join(","),
     JSON.stringify(masterOpts),
     format,
@@ -475,7 +475,10 @@ export async function synthesizeSpeech({ text, items: inputItems, opts = {}, con
     if (file) {
       cachedChunks++;
     } else {
-      const raw = path.join(workDir, `raw-${prep.id}.wav`);
+      // Each speech node needs its own work file. Using prep.id was wrong
+      // (it was never set), so every group overwrote the previous audio and
+      // the final join repeated the last group.
+      const raw = path.join(workDir, `raw-${speechSeen}.wav`);
       await synthesize({
         engine: prep.engine,
         text: prep.text,
@@ -486,7 +489,7 @@ export async function synthesizeSpeech({ text, items: inputItems, opts = {}, con
         instructions: opts.instructions,
         provider: prep.providerName,
       });
-      const processed = path.join(workDir, `chunk-${prep.id}.wav`);
+      const processed = path.join(workDir, `chunk-${speechSeen}.wav`);
       processChunk(raw, processed, {
         rate: prep.rate,
         pitch: prep.pitch,

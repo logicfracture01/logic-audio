@@ -346,6 +346,25 @@ if (!canAudio) {
     assert(body.data.segments[0].rate > 1, "podcast is slightly faster");
   });
 
+  test("multiple speech groups keep their own audio", () => {
+    const long =
+      "Alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike " +
+      "november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu.";
+    const short = "One short line.";
+    const a = path.join(work, "group-a.wav");
+    const b = path.join(work, "group-b.wav");
+    const ab = path.join(work, "group-ab.wav");
+    const one = json(["say", long, "--engine", "espeak", "--no-cache", "-o", a]);
+    const two = json(["say", short, "--engine", "espeak", "--no-cache", "-o", b]);
+    const both = json(["say", `${long} [pause 700] ${short}`, "--engine", "espeak", "--no-cache", "-o", ab]);
+    equal(one.status, 0);
+    equal(two.status, 0);
+    equal(both.status, 0);
+    const longDur = one.body.data.duration;
+    const bothDur = both.body.data.duration;
+    assert(bothDur > longDur + 1, "second group is present, not overwritten");
+  });
+
   test("fades render and stay in cache-separate keys", () => {
     const out = path.join(work, "fade.wav");
     const { body, status } = json(["say", "Fade check.", "--engine", "espeak", "--fade-in", "0.2", "--fade-out", "0.2", "-o", out]);
