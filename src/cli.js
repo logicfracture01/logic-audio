@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 import {
   VERSION,
   EXIT,
@@ -36,11 +37,13 @@ import {
   hasPlayer,
   FORMATS,
   master,
+  analyzeLoudness,
   concatWavs,
   convertToWav,
   writeSilence,
   probe,
   duration,
+  runFfmpeg,
 } from "./audio.js";
 import { Cache } from "./cache.js";
 import { writeSubtitles } from "./subtitles.js";
@@ -511,6 +514,7 @@ COMMANDS.script = {
       "chapter-dir": { type: "string" },
       "chapter-pause": { type: "string" },
       "split-chapters": { type: "boolean" },
+      m4b: { type: "optional" },
     };
     const { opts, positional } = parseArgs(args, spec);
     const cfg = config();
@@ -541,6 +545,110 @@ COMMANDS.script = {
     const chapterPause = opts["chapter-pause"] ? parsePause(opts["chapter-pause"]) : 1200;
     // @preset in the script governs the overall master as well as each line.
     audioOpts.preset = parsed.defaultPreset;
+
+    if (opts.m4b && opts["split-chapters"]) {
+      fail("E_USAGE", "--m4b and --split-chapters are mutually exclusive", "pick one chaptered output");
+    }
+
+    if (opts.m4b) {
+      const requested =
+        typeof opts.m4b === "string"
+          ? opts.m4b
+          : opts.out && opts.out !== "-"
+            ? /\.(m4b|mp4|m4a)$/i.test(opts.out)
+              ? opts.out
+              : `${opts.out.replace(/\.(wav|mp3|ogg|opus|flac)$/i, "")}.m4b`
+            : `${slugify(title || "audiobook", "audiobook")}.m4b`;
+      const target = path.resolve(expandHome(requested));
+      const work = fs.mkdtempSync(path.join(os.tmpdir(), "logic-audio-m4b-"));
+      try {
+        const wavs = [];
+        const chapters = [];
+        let cursor = 0;
+        for (let i = 0; i < parsed.chapters.length; i++) {
+          const chapter = parsed.chapters[i];
+          const wav = path.join(work, `chapter-${String(i + 1).padStart(2, "0")}.wav`);
+          const r = await synthesizeSpeech({
+            items: chapter.items,
+            opts: { ...audioOpts, out: wav, format: "wav", dryRun: ctx.dryRun },
+            config: cfg,
+            onProgress: (current, totalCount, prep) => {
+              if (!ctx.json && !ctx.quiet) progress(current, totalCount, `chapter ${i + 1} · ${prep.engine}`);
+            },
+          });
+          const start = cursor;
+          const end = start + r.duration;
+          chapters.push({
+            index: i + 1,
+            title: chapter.title,
+            start: Number(start.toFixed(3)),
+            end: Number(end.toFixed(3)),
+            duration: Number(r.duration.toFixed(3)),
+          });
+          cursor = end;
+          wavs.push(wav);
+          if (!ctx.dryRun && !ctx.json && !ctx.quiet) log(`  ${c.green("✓")} ${chapter.title}  ${formatDuration(r.duration)}`);
+        }
+
+        if (ctx.dryRun) {
+          const result = {
+            dryRun: true,
+            output: target,
+            format: "m4b",
+            title,
+            chapters,
+            totalDuration: Number(cursor.toFixed(3)),
+            warnings: parsed.warnings,
+          };
+          if (!ctx.json) log(`  ${c.bold("dry run")} would write ${target} with ${chapters.length} chapters`);
+          printWarnings(result.warnings);
+          return result;
+        }
+
+        const joined = path.join(work, "book.wav");
+        concatWavs(wavs, joined);
+        const metaFile = path.join(work, "chapters.txt");
+        fs.writeFileSync(metaFile, buildFfmetadata({ title, chapters }));
+        ensureDir(path.dirname(target));
+        const tmp = path.join(path.dirname(target), `.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}.m4b`);
+        runFfmpeg(
+          [
+            "-i", joined,
+            "-i", metaFile,
+            "-map", "0:a",
+            "-map_metadata", "1",
+            "-map_chapters", "1",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-ac", "1",
+            "-movflags", "+faststart",
+            "-f", "mp4",
+            tmp,
+          ],
+          { timeout: 900000 }
+        );
+        fs.renameSync(tmp, target);
+        const info = probe(target);
+        const result = {
+          output: target,
+          format: "m4b",
+          title,
+          duration: Number(info.duration.toFixed(3)),
+          totalDuration: Number(cursor.toFixed(3)),
+          bytes: fileSize(target),
+          chapters,
+          warnings: parsed.warnings,
+        };
+        if (!ctx.json) {
+          log(`  ${c.green("✓")} ${c.bold(target)}  ${formatDuration(result.duration)}  ${bytes(result.bytes)}  ${c.gray(`${chapters.length} chapters`)}`);
+          for (const ch of chapters) log(`  ${c.gray(String(ch.index).padStart(2))}  ${formatDuration(ch.start)}  ${ch.title}`);
+          printWarnings(result.warnings);
+        }
+        return result;
+      } finally {
+        if (!opts["keep-work"]) fs.rmSync(work, { recursive: true, force: true });
+      }
+    }
 
     if (opts["split-chapters"]) {
       const dir = path.resolve(
@@ -760,8 +868,15 @@ COMMANDS.master = {
         sampleRate: optsMaster.sampleRate,
         channels: 1,
         targetLufs: optsMaster.lufs,
-        sourceLufs: mastered.measured && Number.isFinite(mastered.measured.input_i) ? mastered.measured.input_i : null,
+        sourceLufs:
+          mastered.measured && Number.isFinite(mastered.measured.integratedLufs)
+            ? Number(mastered.measured.integratedLufs.toFixed(2))
+            : null,
+        achievedLufs: Number.isFinite(mastered.achievedLufs) ? Number(mastered.achievedLufs.toFixed(2)) : null,
+        truePeakDb: Number.isFinite(mastered.truePeakDb) ? Number(mastered.truePeakDb.toFixed(2)) : null,
+        targetMet: mastered.targetMet,
         normalize: optsMaster.normalize,
+        warnings: mastered.warning ? [mastered.warning] : [],
       };
       if (outPath === "-") {
         result.buffer = fs.readFileSync(mastered.file);
@@ -769,12 +884,46 @@ COMMANDS.master = {
         delete result.buffer;
         result.stdout = true;
       } else if (!ctx.json) {
-        log(`  ${c.green("✓")} ${c.bold(outPath)}  ${formatDuration(result.duration)}  ${bytes(result.bytes)}  ${c.gray(`${result.sourceLufs ?? "?"} → ${result.targetLufs} LUFS`)}`);
+        log(`  ${c.green("✓")} ${c.bold(outPath)}  ${formatDuration(result.duration)}  ${bytes(result.bytes)}  ${c.gray(`${result.sourceLufs ?? "?"} → ${result.achievedLufs ?? "?"} LUFS (target ${result.targetLufs})`)}`);
+        printWarnings(result.warnings);
       }
       return result;
     } finally {
       if (!opts["keep-work"]) fs.rmSync(work, { recursive: true, force: true });
     }
+  },
+};
+
+COMMANDS.analyze = {
+  summary: "Measure integrated loudness, loudness range and true peak",
+  async run(args) {
+    const { positional } = parseArgs(args, {});
+    if (!positional.length) fail("E_USAGE", "analyze needs an audio file", "logic-audio analyze voice.wav");
+    const files = [];
+    for (const p of positional) {
+      const file = path.resolve(expandHome(p));
+      if (!fs.existsSync(file)) fail("E_NOT_FOUND", `audio file not found: ${file}`);
+      const info = probe(file);
+      const a = analyzeLoudness(file);
+      if (!a) fail("E_FFMPEG", `cannot measure ${file}`, "check that ffmpeg can decode it");
+      files.push({
+        file,
+        duration: Number(info.duration.toFixed(3)),
+        sampleRate: info.sampleRate,
+        channels: info.channels,
+        codec: info.codec,
+        integratedLufs: a.integratedLufs == null ? null : Number(a.integratedLufs.toFixed(2)),
+        lra: a.lra == null ? null : Number(a.lra.toFixed(2)),
+        truePeakDb: a.truePeakDb == null ? null : Number(a.truePeakDb.toFixed(2)),
+      });
+    }
+    if (!ctx.json) {
+      log(table(
+        ["file", "duration", "LUFS", "LRA", "dBTP"],
+        files.map((f) => [path.basename(f.file), formatDuration(f.duration), f.integratedLufs ?? "?", f.lra ?? "?", f.truePeakDb ?? "?"])
+      ));
+    }
+    return files.length === 1 ? files[0] : { files };
   },
 };
 
@@ -832,9 +981,12 @@ COMMANDS.voices = {
         const r = await installVoice(name, cfg, {
           dir: opts.dir || null,
           force: !!opts.force,
-          onProgress: ({ received, total }) => {
+          onProgress: ({ received, total, percent }) => {
             if (!ctx.json && !ctx.quiet && total) {
-              process.stderr.write(`\r  ${(received / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB   `);
+              process.stderr.write(
+                `\r  ${name}  ${String(Math.floor(percent ?? 0)).padStart(3)}%  ` +
+                  `${(received / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB   `
+              );
             }
           },
         });
@@ -953,7 +1105,7 @@ COMMANDS.doctor = {
 COMMANDS.cache = {
   summary: "Inspect or clean the synthesis cache",
   async run(args) {
-    const spec = { "max-size": { type: "string" } };
+    const spec = { "max-size": { type: "string" }, max: { type: "string" } };
     const { opts, positional } = parseArgs(args, spec);
     const cache = new Cache({ enabled: true });
     const action = positional[0] || "stats";
@@ -972,7 +1124,9 @@ COMMANDS.cache = {
       return { cleared: before.files, bytes: before.bytes, dir: cache.root };
     }
     if (action === "prune") {
-      const max = parseBytes(opts["max-size"] || "512MB");
+      // `--max 200` means 200 MB; `--max 200MB` also works.
+      const bare = opts.max !== undefined && /^\d+(?:\.\d+)?$/.test(String(opts.max).trim());
+      const max = bare ? Number(opts.max) * 1024 ** 2 : parseBytes(opts.max !== undefined ? opts.max : opts["max-size"] || "512MB");
       if (ctx.dryRun) {
         const stats = cache.stats();
         log(`  ${c.bold("dry run")} would prune to ${bytes(max)} (now ${stats.human})`);
@@ -1054,6 +1208,8 @@ COMMANDS.capabilities = {
         "logic-audio say \"Hello.\" -o hello.wav",
         "echo \"Long text\" | logic-audio say -o read.mp3 --preset audiobook --words --srt",
         "logic-audio script story.txt --split-chapters -o chapters/",
+        "logic-audio script story.txt -o book.m4b --m4b",
+        "logic-audio analyze voice.wav",
         "logic-audio say \"[voice narrator] [pause 400] Chapter one.\" --engine kokoro",
         "logic-audio say \"A local neural voice.\" --engine piper",
       ],
@@ -1068,6 +1224,31 @@ COMMANDS.capabilities = {
     return data;
   },
 };
+
+function ffmetadataEscape(value) {
+  return String(value ?? "")
+    .replace(/\\/g, "\\\\")
+    .replace(/=/g, "\\=")
+    .replace(/;/g, "\\;")
+    .replace(/#/g, "\\#")
+    .replace(/\r?\n/g, "\\\n");
+}
+
+function buildFfmetadata({ title = null, chapters = [] } = {}) {
+  const lines = [";FFMETADATA1"];
+  if (title) lines.push(`title=${ffmetadataEscape(title)}`);
+  for (const ch of chapters) {
+    lines.push(
+      "",
+      "[CHAPTER]",
+      "TIMEBASE=1/1000",
+      `START=${Math.round(ch.start * 1000)}`,
+      `END=${Math.max(Math.round(ch.end * 1000), Math.round(ch.start * 1000) + 1)}`,
+      `title=${ffmetadataEscape(ch.title)}`
+    );
+  }
+  return lines.join("\n") + "\n";
+}
 
 function parseBytes(value) {
   const m = String(value).trim().match(/^([0-9]*\.?[0-9]+)\s*(b|kb|mb|gb)?$/i);
@@ -1098,6 +1279,7 @@ ${table(["command", "what it does"], [
   ["say [text…]", "Synthesize text to wav/mp3/ogg/flac (the main command)"],
   ["script <file>", "Multi-speaker script / audiobook, optional chapter split"],
   ["master <file>", "Fix and master an existing recording"],
+  ["analyze <file>", "Measure integrated LUFS, LRA and true peak"],
   ["voices", "List voices, install Kokoro/Piper models (--install NAME)"],
   ["doctor", "Check ffmpeg, engines, voices and playback"],
   ["cache", "Stats / prune / clear the synthesis cache"],
@@ -1239,18 +1421,20 @@ ${heading("Script format")}
   @chapter TITLE   start a new chapter
   @pause MS        insert silence
   ## TITLE         start a new chapter
-  # comment        ignored
+  # text           ignored (single # is not a chapter)
 
 ${heading("Options")}
   Same audio options as ${c.cyan("say")}, plus:
   --split-chapters       Render each chapter to its own file
   --chapter-dir DIR      Where chapter files go (default: chapters/)
   --chapter-pause MS     Silence between chapters (default: 1200)
+  --m4b [PATH]           One chaptered audiobook (AAC .m4b/MP4)
   --cast NAME=VOICE      Add a cast entry (repeatable)
   --title TITLE          Override the script title
 
 ${heading("Examples")}
   logic-audio script story.txt -o story.wav --srt
+  logic-audio script story.txt -o book.m4b --m4b
   logic-audio script story.txt --split-chapters --chapter-dir out/
   logic-audio script podcast.txt --cast host=en_US-lessac-medium --preset podcast`,
 
@@ -1285,6 +1469,15 @@ ${heading("Examples")}
   logic-audio master take.wav -o clean.wav --lufs -16 --denoise
   logic-audio master a.wav b.wav --concat --gap 400 -o joined.wav`,
 
+  analyze: `${banner()}
+
+${heading("logic-audio analyze <file…>")}
+  Measure the actual file with EBU R128: integrated loudness, loudness range
+  and true peak. Use it to verify a master instead of trusting the request.
+
+  logic-audio analyze voice.wav
+  logic-audio analyze take.mp3 --json`,
+
   voices: `${banner()}
 
 ${heading("logic-audio voices")}
@@ -1316,7 +1509,7 @@ ${heading("logic-audio doctor")}
 
 ${heading("logic-audio cache")}
   stats (default)   size, file and chunk counts
-  prune             delete oldest entries (--max-size 512MB)
+  prune             delete oldest entries (--max 512, or --max-size 512MB)
   clear             remove the whole cache
   path              print the cache directory`,
 

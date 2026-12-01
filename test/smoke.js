@@ -134,8 +134,37 @@ function probe(file) {
   return { duration: Number(info.duration || 0), format: info.format_name || "" };
 }
 
+/** Measure what the file actually is, independently of the CLI's own report. */
+function loudness(file) {
+  const res = spawnSync(
+    "ffmpeg",
+    ["-nostdin", "-hide_banner", "-i", file, "-af", "ebur128=peak=true", "-f", "null", "-"],
+    { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }
+  );
+  if (res.status !== 0) throw new Error(`ffmpeg ebur128 failed for ${file}: ${res.stderr}`);
+  const text = res.stderr || "";
+  const summary = text.slice(text.lastIndexOf("Summary:"));
+  const num = (re) => {
+    const m = summary.match(re);
+    if (!m) return null;
+    const n = Number(m[1]);
+    return Number.isFinite(n) ? n : null;
+  };
+  return {
+    integratedLufs: num(/I:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*LUFS/i),
+    lra: num(/LRA:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*LU/i),
+    truePeakDb: num(/Peak:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*dBFS/i),
+  };
+}
+
 function read(file) {
   return fs.readFileSync(file, "utf8");
+}
+
+function ffprobeJson(args) {
+  const res = spawnSync("ffprobe", ["-v", "error", ...args, "-of", "json"], { encoding: "utf8" });
+  if (res.status !== 0) throw new Error(`ffprobe failed: ${res.stderr}`);
+  return JSON.parse(res.stdout);
 }
 
 function magic(file, length = 4) {
@@ -346,6 +375,77 @@ if (!canAudio) {
     assert(body.data.segments[0].rate > 1, "podcast is slightly faster");
   });
 
+  test("short input reaches the loudness target and true peak", () => {
+    const cases = [
+      ["short", "Welcome back to the channel.", -16],
+      ["very short", "One short line, spoken softly.", -16],
+      ["quiet target", "Welcome back to the channel.", -20],
+    ];
+    for (const [label, text, target] of cases) {
+      const out = path.join(work, `loud-${label.replace(/\s+/g, "-")}.wav`);
+      const { body, status } = json(["say", text, "--engine", "espeak", "--no-cache", "--lufs", String(target), "-o", out]);
+      equal(status, 0, label);
+      const actual = loudness(out);
+      assert(Number.isFinite(actual.integratedLufs), `${label}: measured LUFS`);
+      assert(
+        Math.abs(actual.integratedLufs - target) <= 0.5,
+        `${label}: ${actual.integratedLufs} LUFS is not within 0.5 LU of ${target}`
+      );
+      assert(actual.truePeakDb == null || actual.truePeakDb <= -1.45, `${label}: true peak ${actual.truePeakDb} dBTP above -1.5`);
+      equal(body.data.targetMet, true, `${label}: targetMet`);
+      assert(
+        Math.abs(body.data.achievedLufs - actual.integratedLufs) <= 0.4,
+        `${label}: reported ${body.data.achievedLufs} vs measured ${actual.integratedLufs}`
+      );
+    }
+  });
+
+  test("loudness target sweep behaves sensibly on short input", () => {
+    const src = path.join(work, "sweep-source.wav");
+    const made = json(["say", "Sweep check for the mastering chain.", "--engine", "espeak", "--no-cache", "-o", src]);
+    equal(made.status, 0, "source");
+    const achieved = [];
+    for (const target of [-20, -18, -16, -14]) {
+      const out = path.join(work, `sweep-${Math.abs(target)}.wav`);
+      const { body, status } = json(["master", src, "-o", out, "--lufs", String(target)]);
+      equal(status, 0, `target ${target}`);
+      const actual = loudness(out);
+      assert(
+        Math.abs(actual.integratedLufs - target) <= 0.5,
+        `target ${target}: measured ${actual.integratedLufs}`
+      );
+      assert(actual.truePeakDb == null || actual.truePeakDb <= -1.45, `target ${target}: peak ${actual.truePeakDb}`);
+      equal(body.data.targetMet, true, `target ${target}: targetMet`);
+      achieved.push(actual.integratedLufs);
+    }
+    for (let i = 1; i < achieved.length; i++) {
+      assert(achieved[i] > achieved[i - 1] + 0.5, `sweep is not monotonic: ${achieved.join(", ")}`);
+    }
+  });
+
+  test("long input still lands on the target", () => {
+    const text =
+      "A longer passage should behave the same way as a short one. " +
+      "The mastering chain measures the conditioned voice, applies the gain that is actually needed, " +
+      "limits the peaks, and then checks the result again. That matters most for speech, where a " +
+      "single syllable can carry most of the crest factor and fool a linear normalizer.";
+    const out = path.join(work, "loud-long.wav");
+    const { body, status } = json(["say", text, "--engine", "espeak", "--no-cache", "--lufs", "-18", "-o", out]);
+    equal(status, 0);
+    const actual = loudness(out);
+    assert(Math.abs(actual.integratedLufs + 18) <= 0.5, `long input: ${actual.integratedLufs} LUFS`);
+    equal(body.data.targetMet, true);
+  });
+
+  test("analyze reports LUFS, LRA and true peak for real audio", () => {
+    const { body, status } = json(["analyze", hello]);
+    equal(status, 0);
+    assert(Number.isFinite(body.data.integratedLufs), "integrated LUFS");
+    assert(Number.isFinite(body.data.lra), "LRA");
+    assert(body.data.truePeakDb == null || body.data.truePeakDb <= 0, "true peak");
+    assert(body.data.duration > 0.5, "duration");
+  });
+
   test("multiple speech groups keep their own audio", () => {
     const long =
       "Alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike " +
@@ -453,6 +553,8 @@ if (!canAudio) {
     assert(d.duration > 3, "duration");
     equal(d.preset, "audiobook");
     exists(path.join(work, "story.srt"));
+    assert(Array.isArray(d.subtitles) && d.subtitles.length === 1, "script JSON includes the subtitle path");
+    equal(d.subtitles[0].file, path.join(work, "story.srt"));
   });
 
   test("script --split-chapters writes one file per chapter", () => {
@@ -469,6 +571,42 @@ if (!canAudio) {
     }
     const index = JSON.parse(read(d.index));
     equal(index.chapters.length, 2);
+  });
+
+  test("script --m4b writes one file with chapter markers", () => {
+    const script = path.join(work, "story.txt");
+    const out = path.join(work, "story.m4b");
+    const { body, status } = json(["script", script, "-o", out, "--m4b"]);
+    equal(status, 0, "exit code");
+    exists(out);
+    equal(body.data.format, "m4b");
+    equal(body.data.chapters.length, 2);
+    const probe = ffprobeJson(["-show_chapters", out]);
+    equal(probe.chapters.length, 2, "ffprobe chapters");
+    equal(probe.chapters[0].tags.title, "Chapter One");
+    equal(probe.chapters[1].tags.title, "Chapter Two");
+    assert(Number(probe.chapters[1].start_time) > 0, "second chapter starts later");
+    const info = ffprobeJson(["-show_entries", "format=format_name,duration", out]).format;
+    includes(info.format_name, "mp4");
+    assert(Number(info.duration) > 1, "m4b duration");
+  });
+
+  test("a single # heading is ignored with a warning", () => {
+    const file = path.join(work, "hash-heading.txt");
+    fs.writeFileSync(file, [
+      "@cast narrator=espeak:en-us",
+      "# Not a chapter",
+      "## Real Chapter",
+      "narrator: Hello.",
+      "",
+    ].join("\n"));
+    const { body, status } = json(["script", file, "--dry-run"]);
+    equal(status, 0);
+    assert(
+      body.data.warnings.some((w) => w.includes("only ## starts a chapter")),
+      `expected a heading warning, got ${JSON.stringify(body.data.warnings)}`
+    );
+    equal(body.data.chapters.length, 1);
   });
 
   test("script split dry run writes nothing", () => {
@@ -492,6 +630,9 @@ if (!canAudio) {
     equal(preview.body.data.dryRun, true);
     assert(preview.body.data.wouldClear > 0, "would clear entries");
     assert(json(["cache"]).body.data.files > 0, "dry-run keeps the cache");
+    const prunedMb = json(["cache", "prune", "--max", "1"]);
+    equal(prunedMb.status, 0);
+    equal(prunedMb.body.data.limit, 1024 * 1024, "--max is megabytes");
     const pruned = json(["cache", "prune", "--max-size", "1KB"]);
     equal(pruned.status, 0);
     assert(pruned.body.data.removed > 0, "pruned something");
@@ -504,12 +645,19 @@ if (!canAudio) {
 
   // ── optional: real piper voice ─────────────────────────────────────────
   if (process.env.LA_TEST_PIPER === "1") {
-    test("piper synthesizes a local neural voice", () => {
-      const { body, status } = json(["say", "A local neural voice.", "--engine", "piper", "-o", path.join(work, "piper.wav")]);
+    test("piper synthesizes a local neural voice at the loudness target", () => {
+      const out = path.join(work, "piper.wav");
+      const { body, status } = json(["say", "A local neural voice.", "--engine", "piper", "-o", out]);
       equal(status, 0, "exit code");
       equal(body.data.engine, "piper");
       assert(body.data.voice && body.data.voice !== "default", "voice name");
       assert(body.data.duration > 0.5, "duration");
+      const actual = loudness(out);
+      assert(
+        Math.abs(actual.integratedLufs - body.data.targetLufs) <= 0.5,
+        `piper ${actual.integratedLufs} LUFS, target ${body.data.targetLufs}`
+      );
+      equal(body.data.targetMet, true);
     });
   } else {
     skip("piper synthesis", "set LA_TEST_PIPER=1 to enable");

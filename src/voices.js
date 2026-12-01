@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import crypto from "node:crypto";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { spawnSync } from "node:child_process";
@@ -267,6 +268,13 @@ export function resolveVoice(spec, config = DEFAULT_CONFIG) {
   const text = String(wanted);
   if (config.voices?.[text]) return resolveVoice(normalizeSpec(config.voices[text]), config);
 
+  if (isKokoroVoiceName(text) && !kokoro.some((v) => v.name === text)) {
+    if (!kokoro.length) {
+      fail("E_NO_VOICE", `Kokoro voice "${text}" needs the Kokoro-82M model`, "run: logic-audio voices --install kokoro");
+    }
+    fail("E_NO_VOICE", `Kokoro voice "${text}" is not installed`, `run: logic-audio voices --install kokoro:${text}`);
+  }
+
   if (text.startsWith("piper:")) {
     const name = text.slice(6);
     const match = piper.find((v) => v.name === name);
@@ -421,12 +429,14 @@ export async function installKokoroVoice(name, config = DEFAULT_CONFIG, { dir = 
   ensureDir(path.join(targetDir, "voices"));
 
   const files = [];
+  const checksums = [];
   let skipped = true;
   const fetchFile = async (url, dest) => {
     if (fileExists(dest) && !force) return;
     skipped = false;
-    await download(url, dest, onProgress);
+    const info = await download(url, dest, onProgress);
     files.push(dest);
+    if (info) checksums.push({ file: dest, ...info });
   };
 
   await fetchFile(`${KOKORO_BASE}/onnx/model_quantized.onnx`, path.join(targetDir, "model_quantized.onnx"));
@@ -442,6 +452,7 @@ export async function installKokoroVoice(name, config = DEFAULT_CONFIG, { dir = 
       path.join(targetDir, "model_quantized.onnx"),
       path.join(targetDir, "voices", `${voice}.bin`),
     ],
+    checksums,
     skipped,
   };
 }
@@ -473,10 +484,13 @@ export async function installVoice(name, config = DEFAULT_CONFIG, { dir = null, 
   }
 
   const jsonUrl = `${onnxUrl.replace(/\?.*$/, "")}.json?download=true`;
-  await download(onnxUrl, onnxFile, onProgress);
-  await download(jsonUrl, jsonFile, onProgress);
+  const checksums = [];
+  const first = await download(onnxUrl, onnxFile, onProgress);
+  if (first) checksums.push({ file: onnxFile, ...first });
+  const second = await download(jsonUrl, jsonFile, onProgress);
+  if (second) checksums.push({ file: jsonFile, ...second });
   piperCache = null;
-  return { name: baseName, dir: targetDir, files: [onnxFile, jsonFile], skipped: false };
+  return { name: baseName, dir: targetDir, files: [onnxFile, jsonFile], checksums, skipped: false };
 }
 
 async function download(url, dest, onProgress) {
@@ -491,11 +505,21 @@ async function download(url, dest, onProgress) {
     fail("E_NETWORK", `download failed (${res.status} ${res.statusText}): ${url}`, res.status === 404 ? "check the voice id with: logic-audio voices --catalog" : "");
   }
   const total = Number(res.headers.get("content-length") || 0);
+  // Hugging Face publishes the LFS SHA-256 in x-linked-etag (quoted). Small
+  // files use a different ETag, so only verify a 64-character hex digest.
+  const etag = String(res.headers.get("x-linked-etag") || res.headers.get("etag") || "")
+    .replace(/^W\//, "")
+    .replace(/"/g, "")
+    .trim()
+    .toLowerCase();
+  const expected = /^[0-9a-f]{64}$/.test(etag) ? etag : null;
+  const digest = crypto.createHash("sha256");
   let received = 0;
   const body = Readable.fromWeb(res.body);
   body.on("data", (chunk) => {
     received += chunk.length;
-    if (onProgress) onProgress({ received, total, url });
+    digest.update(chunk);
+    if (onProgress) onProgress({ received, total, percent: total ? (received / total) * 100 : null, url });
   });
   await pipeline(body, fs.createWriteStream(tmp));
   if (total && received !== total) {
@@ -504,9 +528,19 @@ async function download(url, dest, onProgress) {
     } catch {
       /* ignore */
     }
-    fail("E_NETWORK", `incomplete download: ${url}`);
+    fail("E_NETWORK", `incomplete download: ${url} (${received} of ${total} bytes)`);
+  }
+  const sha256 = digest.digest("hex");
+  if (expected && expected !== sha256) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      /* ignore */
+    }
+    fail("E_NETWORK", `checksum mismatch for ${url}`, `expected sha256 ${expected}, got ${sha256}`);
   }
   fs.renameSync(tmp, dest);
+  return { bytes: received, sha256, verified: expected ? true : null };
 }
 
 export function voiceModelDirs() {

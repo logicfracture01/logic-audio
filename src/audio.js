@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
@@ -269,44 +270,162 @@ export function parseLoudnormJson(text) {
 }
 
 /**
- * Master a joined voice track: cleanup, tone, compression, EBU R128 loudness
- * (two-pass linear when possible), limiter, and export.
+ * Measure an audio file with EBU R128 (ffmpeg's ebur128 filter). This reports
+ * the integrated loudness, loudness range and true peak of the actual output,
+ * which is what mastering decisions and `analyze` should trust.
+ */
+export function analyzeLoudness(input) {
+  const res = spawnSync(
+    FFMPEG,
+    ["-nostdin", "-hide_banner", "-loglevel", "info", "-y", "-i", input, "-af", "ebur128=peak=true", "-f", "null", "-"],
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 900000 }
+  );
+  if (res.status !== 0) return null;
+  return parseEbur128(res.stderr);
+}
+
+export function parseEbur128(text) {
+  const src = String(text || "");
+  const idx = src.lastIndexOf("Summary:");
+  const summary = idx === -1 ? src : src.slice(idx);
+  const num = (re) => {
+    const m = summary.match(re);
+    if (!m) return null;
+    const value = Number(m[1]);
+    return Number.isFinite(value) ? value : null;
+  };
+  return {
+    integratedLufs: num(/I:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*LUFS/i),
+    lra: num(/LRA:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*LU/i),
+    truePeakDb: num(/Peak:\s*(-?(?:\d+(?:\.\d+)?|inf))\s*dBFS/i),
+  };
+}
+
+/**
+ * Master a joined voice track: cleanup, tone, compression, loudness, limiter.
+ *
+ * loudnorm's linear mode is deliberately not used: it caps the gain to protect
+ * true peak, so short high-crest speech silently lands several LU below the
+ * requested target. Instead we measure the conditioned track, apply that gain,
+ * limit to the true-peak ceiling, measure again and correct until the target is
+ * within tolerance (or the limiter makes it impossible).
  */
 export function master(input, output, opts = {}) {
   const format = opts.format || "wav";
-  const fmt = formatArgs(format, opts.sampleRate || 44100);
-  const prefilter = buildPrefilter({ ...opts, totalDuration: opts.totalDuration ?? duration(input) });
+  const sampleRate = opts.sampleRate || 44100;
+  const fmt = formatArgs(format, sampleRate);
   const targetLufs = opts.lufs ?? -16;
   const truePeak = opts.truePeak ?? -1.5;
+  const normalize = opts.normalize !== false;
+  const prefilter = buildPrefilter({ ...opts, totalDuration: opts.totalDuration ?? duration(input) });
 
-  let measured = null;
-  if (opts.normalize !== false) {
-    measured = measureLoudness(input, prefilter, { lufs: targetLufs, truePeak, lra: opts.lra ?? 11 });
-  }
+  // `alimiter` caps sample peaks; EBU true peak also sees inter-sample peaks,
+  // and lossy encoders add a little more. Leave headroom so both stay under
+  // the requested ceiling.
+  const lossy = !!FORMATS[format]?.lossy;
+  const ceiling = truePeak - (lossy ? 1.4 : 1.2);
+  const limit = clamp(10 ** (-Math.abs(ceiling) / 20), 0.5, 0.99).toFixed(4);
 
-  const filters = [...prefilter];
-  if (opts.normalize !== false) {
-    if (measured && Number.isFinite(measured.input_i)) {
-      filters.push(
-        `loudnorm=I=${targetLufs}:TP=${truePeak}:LRA=${opts.lra ?? 11}` +
-          `:measured_I=${measured.input_i}:measured_TP=${measured.input_tp}` +
-          `:measured_LRA=${measured.input_lra}:measured_thresh=${measured.input_thresh}` +
-          `:offset=${measured.target_offset}:linear=true:print_format=summary`
-      );
-    } else {
-      filters.push(`loudnorm=I=${targetLufs}:TP=${truePeak}:LRA=${opts.lra ?? 11}`);
-    }
-  }
-  filters.push(`alimiter=limit=${clamp(10 ** (-Math.abs(truePeak) / 20), 0.5, 0.99).toFixed(4)}:attack=5:release=50:level=false`);
-
-  const dest = output === "-" ? path.join(opts.workDir || path.dirname(input), `master-${crypto.randomBytes(4).toString("hex")}.${fmt.ext}`) : output;
+  const ownedWork = !opts.workDir;
+  const workDir = opts.workDir || fs.mkdtempSync(path.join(os.tmpdir(), "logic-audio-master-"));
+  ensureDir(workDir);
+  const dest = output === "-" ? path.join(workDir, `stdout-${crypto.randomBytes(4).toString("hex")}.${fmt.ext}`) : output;
   ensureDir(path.dirname(dest));
   const tmp = output === "-" ? dest : path.join(path.dirname(dest), `.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}.${fmt.ext}`);
-  runFfmpeg(["-i", input, "-vn", "-af", filters.join(","), ...fmt.codec, "-map_metadata", "-1", "-map_chapters", "-1", tmp], {
-    timeout: 900000,
-  });
-  if (output !== "-") fs.renameSync(tmp, dest);
-  return { file: output === "-" ? dest : dest, lufs: targetLufs, measured, format, ext: fmt.ext };
+
+  try {
+    // Condition once, then only adjust gain and limiting on this clean copy.
+    const clean = path.join(workDir, `clean-${crypto.randomBytes(4).toString("hex")}.wav`);
+    runFfmpeg(
+      ["-i", input, "-vn", "-af", prefilter.join(",") || "anull", "-ac", "1", "-ar", String(sampleRate), "-c:a", "pcm_s16le", clean],
+      { timeout: 900000 }
+    );
+
+    const measured = analyzeLoudness(clean) || { integratedLufs: null, lra: null, truePeakDb: null };
+    let tunedFile = clean;
+    let tuned = measured;
+
+    const render = (gainDb, file) => {
+      const chain = [];
+      if (Math.abs(gainDb) > 0.001) chain.push(`volume=${gainDb.toFixed(3)}dB`);
+      chain.push(`alimiter=limit=${limit}:attack=5:release=50:level=false`);
+      runFfmpeg(
+        ["-i", clean, "-vn", "-af", chain.join(","), "-ac", "1", "-ar", String(sampleRate), "-c:a", "pcm_s16le", file],
+        { timeout: 900000 }
+      );
+      return analyzeLoudness(file);
+    };
+
+    if (normalize && Number.isFinite(measured.integratedLufs)) {
+      let gainDb = targetLufs - measured.integratedLufs;
+      let best = null;
+      for (let attempt = 0; attempt < 7; attempt++) {
+        const candidate = path.join(workDir, `loud-${attempt}.wav`);
+        const analysis = render(gainDb, candidate);
+        if (!analysis || !Number.isFinite(analysis.integratedLufs)) break;
+        const delta = targetLufs - analysis.integratedLufs;
+        if (!best || Math.abs(delta) < best.distance) {
+          best = { file: candidate, analysis, distance: Math.abs(delta) };
+        }
+        if (Math.abs(delta) <= 0.15) break;
+        gainDb = clamp(gainDb + delta, -60, 60);
+      }
+      if (best) {
+        tunedFile = best.file;
+        tuned = best.analysis;
+      }
+    } else {
+      // Normalization off (or too short to measure): still respect true peak.
+      const candidate = path.join(workDir, "loud-0.wav");
+      tuned = render(0, candidate) || measured;
+      tunedFile = candidate;
+    }
+
+    if (format === "wav") {
+      fs.copyFileSync(tunedFile, tmp);
+    } else {
+      runFfmpeg(["-i", tunedFile, "-vn", ...fmt.codec, "-map_metadata", "-1", "-map_chapters", "-1", tmp], {
+        timeout: 900000,
+      });
+    }
+    if (output !== "-") fs.renameSync(tmp, dest);
+
+    // Report what the listener actually gets (the encoded file when possible).
+    const achieved = analyzeLoudness(dest) || tuned;
+    const achievedLufs = Number.isFinite(achieved.integratedLufs) ? achieved.integratedLufs : null;
+    const truePeakDb = Number.isFinite(achieved.truePeakDb) ? achieved.truePeakDb : null;
+    const targetMet =
+      achievedLufs == null ? false : Math.abs(achievedLufs - targetLufs) <= 0.5 && (truePeakDb == null || truePeakDb <= truePeak + 0.05);
+    const tooQuiet = achievedLufs != null && achievedLufs < targetLufs;
+    const warning =
+      !normalize || targetMet
+        ? null
+        : `loudness target ${targetLufs} LUFS not met: achieved ${achievedLufs == null ? "?" : achievedLufs.toFixed(1)} LUFS` +
+          (truePeakDb == null ? "" : ` at ${truePeakDb.toFixed(1)} dBTP`) +
+          (tooQuiet ? " (true-peak limiting prevents more gain)" : "");
+
+    return {
+      file: dest,
+      lufs: targetLufs,
+      targetLufs,
+      measured,
+      achievedLufs,
+      truePeakDb,
+      targetMet,
+      normalize,
+      format,
+      ext: fmt.ext,
+      warning,
+    };
+  } finally {
+    if (ownedWork && output !== "-") {
+      try {
+        fs.rmSync(workDir, { recursive: true, force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
 }
 
 export function exportAudio(input, output, { format = "wav", sampleRate = 44100 } = {}) {

@@ -59,12 +59,17 @@ logic-audio say --file demo/stress.txt --engine kokoro --voice am_michael \
 - Presets for narration, audiobooks, podcasts, news, whispers, emotion and more.
 - Practical SSML subset: `speak`, `break`, `prosody`, `voice`, `emphasis`,
   `p`, `s`, `say-as`, `sub`, `phoneme`.
-- Script mode: speaker lines, cast, chapters, chapter splitting, audiobook output.
+- Script mode: speaker lines, cast, chapters, chapter splitting, and a single
+  `.m4b`/MP4 audiobook with real chapter markers.
 - Mastering: silence trim, high-pass, denoise, de-esser, EQ, compression,
-  ambience, two-pass loudness normalization, true-peak limiter, fades.
+  ambience, iterative EBU R128 gain correction, true-peak limiter, fades.
+- Loudness verification: `analyze` measures integrated LUFS, LRA and true peak;
+  `say`/`master` report `achievedLufs`, `truePeakDb` and `targetMet`.
 - Subtitles and timings: SRT, WebVTT, measured segment times, approximate word times.
 - Two-level cache (processed chunks + final render) keyed by text, voice,
-  performance and mastering options.
+  performance and mastering options, with a size cap.
+- Voice installs show download progress and verify the SHA-256 published by
+  Hugging Face when it is available.
 - Zero npm runtime dependencies. Node.js 18+. MIT.
 
 ## Install
@@ -200,8 +205,14 @@ logic-audio say "Stream me." -o - | ffplay -autoexit -
 # dialogue with casting
 logic-audio script story.txt -o story.wav --srt
 
+# single-file audiobook with chapter markers
+logic-audio script story.txt -o story.m4b --m4b
+
 # fix a recording you already have
 logic-audio master take.wav -o clean.wav --lufs -16 --denoise
+
+# verify what a file actually measures
+logic-audio analyze clean.wav
 ```
 
 Agent-friendly JSON:
@@ -219,6 +230,7 @@ logic-audio capabilities --json
 | `say [text...]` | Synthesize text, a file or stdin into one mastered file |
 | `script <file>` | Multi-speaker script or audiobook, optional chapter split |
 | `master <file...>` | Clean, normalize and export an existing recording |
+| `analyze <file...>` | Measure integrated LUFS, LRA and true peak |
 | `voices` | List voices, install Kokoro/Piper models, show the catalog |
 | `doctor` | Check ffmpeg, ONNX Runtime, engines, voices, playback and cache |
 | `cache` | Stats, prune, clear, path |
@@ -404,7 +416,7 @@ Directives:
 | `@chapter TITLE` | Start a chapter |
 | `@pause MS` | Insert silence |
 | `## TITLE` | Start a chapter |
-| `# comment` | Ignored |
+| `# comment` | Ignored (a single `# heading` warns; use `##` for chapters) |
 
 Lines before the first `##` belong to a chapter named `Main`. `name: text`
 start a speaker line; a missing cast entry falls back to the default voice with
@@ -423,11 +435,18 @@ logic-audio script story.txt -o story.wav --chapter-pause 1200
 
 # one mastered file plus subtitles per chapter, and index.json
 logic-audio script story.txt --split-chapters --chapter-dir chapters/ --srt
+
+# one AAC audiobook with embedded chapter markers
+logic-audio script story.txt -o book.m4b --m4b
 ```
 
 `--split-chapters` writes `01-chapter-one.wav`, `01-chapter-one.srt`, …, plus
 `index.json` with titles, durations and byte sizes. In split mode explicit
 subtitle paths are replaced by per-chapter sibling files.
+
+`--m4b [PATH]` renders and masters each chapter, concatenates them, and muxes
+one AAC `.m4b`/MP4 file with chapter markers read by players and audiobook
+apps. It and `--split-chapters` are mutually exclusive.
 
 ## Engines
 
@@ -477,9 +496,15 @@ The internal pipeline is 44.1 kHz mono:
 4. **Join** — chunks and pauses are concatenated at 44.1 kHz.
 5. **Master** — high-pass, optional FFT denoise, de-esser, low-mid cut,
    presence EQ, bass shelf, gentle bus compression, optional ambience
-   (`small`/`medium`/`large`), two-pass EBU R128 loudness normalization with a
-   linear gain when possible, true-peak limiter, then export.
-6. **Subtitles and metadata** — measured segment timings come from the real
+   (`small`/`medium`/`large`), then loudness. The conditioned track is measured
+   with EBU R128, the exact gain is applied, true peaks are limited, and the
+   result is measured and corrected again until it is within ±0.5 LU of the
+   target (or the ceiling prevents more gain). This avoids `loudnorm`'s linear
+   mode silently under-shooting short, high-crest speech.
+6. **Verify and report** — the encoded file is measured again; JSON exposes
+   `sourceLufs`, `achievedLufs`, `truePeakDb` and `targetMet`, and an unmet
+   target is a warning. `analyze` runs the same measurement on any file.
+7. **Subtitles and metadata** — measured segment timings come from the real
    timeline; sentence boundaries snap to detected pauses.
 
 The same chain is available for existing recordings with `master`, which can
@@ -644,7 +669,7 @@ Every command accepts `--json` and returns one object on stdout:
 {
   "ok": true,
   "command": "say",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "elapsedMs": 18420,
   "warnings": [],
   "data": {
@@ -662,6 +687,9 @@ Every command accepts `--json` and returns one object on stdout:
     "targetLufs": -18,
     "truePeak": -1.5,
     "sourceLufs": -24,
+    "achievedLufs": -18.1,
+    "truePeakDb": -1.8,
+    "targetMet": true,
     "cached": false,
     "chunksCached": 0,
     "chunkCount": 1,
@@ -697,7 +725,7 @@ Errors keep the same envelope with `ok: false` and an `error` object:
 {
   "ok": false,
   "command": "say",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "error": {
     "code": "E_NO_VOICE",
     "message": "voice \"nope\" is not installed",
@@ -743,11 +771,14 @@ Two levels:
 
 Keys include the model path, model mtime and (for Kokoro) the style-vector path
 and mtime, so reinstalling a voice invalidates its entries. Cloud keys include
-provider settings but never the API key. The cache prunes itself to
-`cacheMaxBytes` (512 MB by default) after a render; manage it manually with:
+provider settings but never the API key. Mastering options are part of the
+final key, so changing `--lufs`, `--true-peak`, EQ or fades cannot reuse a
+stale master. The cache prunes itself to `cacheMaxBytes` (512 MB by default)
+after a render; manage it manually with:
 
 ```sh
 logic-audio cache
+logic-audio cache prune --max 256
 logic-audio cache prune --max-size 256MB
 logic-audio cache clear
 logic-audio cache path

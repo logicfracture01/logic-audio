@@ -109,7 +109,12 @@ export function parseScript(source, opts, config, { cast: cliCast = [], name = n
       startChapter(trimmed.replace(/^##\s+/, "") || `Chapter ${chapters.length + 1}`);
       continue;
     }
-    if (trimmed.startsWith("#")) continue;
+    if (trimmed.startsWith("#")) {
+      if (/^#\s+\S/.test(trimmed)) {
+        warnings.push(`ignored heading "${trimmed.replace(/^#\s+/, "")}": only ## starts a chapter`);
+      }
+      continue;
+    }
 
     const speakerMatch = trimmed.match(/^([A-Za-z][\w .'’-]{0,30}?):\s+(.*)$/);
     let speaker = currentSpeaker;
@@ -140,7 +145,7 @@ export function parseScript(source, opts, config, { cast: cliCast = [], name = n
     fail("E_NO_TEXT", "the script has no speakable lines", "write lines like: narrator: Hello there.");
   }
 
-  return { title, chapters, cast, defaultVoice, defaultPreset, warnings };
+  return { title, chapters, cast, defaultVoice, defaultPreset, warnings: [...new Set(warnings)] };
 }
 
 export function mergeChapterItems(chapters, { chapterPause = 1200 } = {}) {

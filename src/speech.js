@@ -434,7 +434,7 @@ export async function synthesizeSpeech({ text, items: inputItems, opts = {}, con
   }
 
   const finalKey = hash(
-    "final-v2",
+    "final-v3",
     prepared.map((p) => p.key).join(","),
     JSON.stringify(masterOpts),
     format,
@@ -601,10 +601,19 @@ export async function synthesizeSpeech({ text, items: inputItems, opts = {}, con
   const finalDuration = round3(probe(finalTmp).duration || joinedDuration);
   scaleSegments(segments, joinedDuration, finalDuration);
 
+  const sourceLufs =
+    mastered.measured && Number.isFinite(mastered.measured.integratedLufs) ? round1(mastered.measured.integratedLufs) : null;
+  const achievedLufs = Number.isFinite(mastered.achievedLufs) ? round1(mastered.achievedLufs) : null;
+  const truePeakDb = Number.isFinite(mastered.truePeakDb) ? round1(mastered.truePeakDb) : null;
+  if (mastered.warning) warnings.push(mastered.warning);
+
   const result = {
     ...base,
     duration: finalDuration,
-    sourceLufs: mastered.measured && Number.isFinite(mastered.measured.input_i) ? round1(mastered.measured.input_i) : null,
+    sourceLufs,
+    achievedLufs,
+    truePeakDb,
+    targetMet: mastered.targetMet,
   };
 
   const meta = {
