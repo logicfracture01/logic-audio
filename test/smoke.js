@@ -269,6 +269,7 @@ test("kokoro tokens keep word separators and the style row matches the ONNX conv
 });
 
 test("kokoro discovery honours kokoro.model, then graph fidelity", () => {
+  equal(DEFAULT_CONFIG.kokoro.model, "model_quantized.onnx", "int8 stays the default graph");
   const base = path.join(work, "kokoro-pick");
   const dir = path.join(base, "kokoro");
   fs.mkdirSync(path.join(dir, "voices"), { recursive: true });

@@ -36,6 +36,8 @@ import {
 } from "./audio.js";
 
 const INTERNAL_RATE = 44100;
+// Bump when phonemization/tokenization changes so cached chunks are re-synthesized.
+const SYNTH_VERSION = 1;
 
 /**
  * Resolve the engine once. Cloud engines do not need a local voice model.
@@ -287,7 +289,7 @@ function prepareItems(items, opts, config, resolution, lexicon) {
       volume,
       lowpass,
       key: null,
-      signature: JSON.stringify([engine, voiceKey(voice), providerName, item.presetName, rate.toFixed(5), pitch.toFixed(5), volume.toFixed(5), lowpass]),
+      signature: JSON.stringify([SYNTH_VERSION, engine, voiceKey(voice), providerName, item.presetName, rate.toFixed(5), pitch.toFixed(5), volume.toFixed(5), lowpass]),
     };
     return g;
   };
@@ -327,7 +329,7 @@ function prepareItems(items, opts, config, resolution, lexicon) {
     const volume = clamp(base.volume + (item.style.volume ?? 0), -60, 12);
     const lowpass = preset.lowpass || 0;
     const providerName = voice.provider || opts.provider || (["openai", "elevenlabs", "http"].includes(engine) ? engine : null);
-    const signature = JSON.stringify([engine, voiceKey(voice), providerName, item.presetName, rate.toFixed(5), pitch.toFixed(5), volume.toFixed(5), lowpass]);
+    const signature = JSON.stringify([SYNTH_VERSION, engine, voiceKey(voice), providerName, item.presetName, rate.toFixed(5), pitch.toFixed(5), volume.toFixed(5), lowpass]);
 
     if (signature === group.signature && group.chars + text.length + 1 <= maxGroupChars) {
       group.text += " " + text;
@@ -434,7 +436,7 @@ export async function synthesizeSpeech({ text, items: inputItems, opts = {}, con
   }
 
   const finalKey = hash(
-    "final-v3",
+    "final-v4",
     prepared.map((p) => p.key).join(","),
     JSON.stringify(masterOpts),
     format,
