@@ -245,8 +245,9 @@ function kokoroWordIds(word, vocab) {
  * a 510-token context; we stop at 500 and add boundary tokens. This avoids
  * one eSpeak call per word (which made long text quadratically slow).
  */
-function kokoroGroups(ipa, vocab, text = "", limit = KOKORO_LIMIT) {
+export function kokoroGroups(ipa, vocab, text = "", limit = KOKORO_LIMIT) {
   const words = kokoroMerged(ipa).split(/\s+/).filter(Boolean);
+  const space = vocab[" "];
   const groups = [];
   let current = [];
   let length = 2; // leading + trailing boundary tokens
@@ -264,7 +265,14 @@ function kokoroGroups(ipa, vocab, text = "", limit = KOKORO_LIMIT) {
       for (let i = 0; i < ids.length; i += limit - 2) groups.push(ids.slice(i, i + limit - 2));
       continue;
     }
-    if (length + ids.length > limit) flush();
+    // Kokoro is trained on phoneme strings that keep the word separators: the
+    // space is a real token (id 16), and the style vector's row counts it too.
+    const sep = current.length && space !== undefined ? 1 : 0;
+    if (length + sep + ids.length > limit) flush();
+    if (current.length && space !== undefined) {
+      current.push(space);
+      length += 1;
+    }
     current.push(...ids);
     length += ids.length;
   }
@@ -355,6 +363,8 @@ function synthesizeKokoroGroup({ ids, voice, config, runner, outFile, workDir })
       "--kind", "kokoro",
       "--ids", idsFile,
       "--style", voice.stylePath,
+      // The ONNX model expects the style row at input_ids length - 2, where the
+      // two boundary zeros are already included (kokoro-js does the same).
       "--style-row", String(Math.max(0, ids.length - 2)),
       "--out", outFile,
       "--sample-rate", String(voice.sampleRate || 24000),

@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { kokoroGroups } from "../src/engines/native.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
@@ -257,8 +258,15 @@ test("voices --catalog --json", () => {
   includes(body.data.piper, "rhasspy/piper-voices");
 });
 
-test("voices --install --dry-run downloads nothing", () => {
-  const { body, status } = json(["voices", "--install", "en_US-lessac-medium", "--dry-run"]);
+test("kokoro tokens keep word separators and the style row matches the ONNX convention", () => {
+  const vocab = { a: 43, b: 44, " ": 16 };
+  const [ids] = kokoroGroups("ab ab", vocab);
+  equal(JSON.stringify(ids), JSON.stringify([0, 43, 44, 16, 43, 44, 0]), "boundary + space + phoneme ids");
+  // kokoro-js indexes the style vector at input_ids length - 2.
+  equal(ids.length - 2, 5, "style row");
+});
+
+test("voices --install --dry-run downloads nothing", () => {  const { body, status } = json(["voices", "--install", "en_US-lessac-medium", "--dry-run"]);
   equal(status, 0);
   equal(body.data.dryRun, true);
   assert(body.data.wouldInstall.includes("en_US-lessac-medium"), "planned install");
