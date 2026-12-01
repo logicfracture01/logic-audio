@@ -145,7 +145,7 @@ static double parse_double(const char *s, double def) {
 int main(int argc, char **argv) {
   const char *model = NULL, *kind = "vits", *ids_path = NULL, *out = NULL,
              *style_path = NULL;
-  int rate = 22050, threads = 2, style_row = -1, inspect = 0;
+  int rate = 22050, threads = 2, style_row = -1, inspect = 0, low_memory = 0, debug = 0;
   int lead_ms = 80, tail_ms = 100;
   double length_scale = 1.0, noise_scale = 0.667, noise_w = 0.8, speed = 1.0;
 
@@ -167,6 +167,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(a, "--lead-ms")) lead_ms = parse_int(v, 80), i++;
     else if (!strcmp(a, "--tail-ms")) tail_ms = parse_int(v, 100), i++;
     else if (!strcmp(a, "--inspect")) inspect = 1;
+    else if (!strcmp(a, "--low-memory")) low_memory = 1;
+    else if (!strcmp(a, "--debug")) debug = 1;
     else die("unknown option %s", a);
   }
   if (!model) die("--model is required");
@@ -182,7 +184,15 @@ int main(int argc, char **argv) {
   ORT(ort->CreateSessionOptions(&so));
   ORT(ort->SetIntraOpNumThreads(so, threads));
   ORT(ort->SetSessionGraphOptimizationLevel(so, ORT_ENABLE_ALL));
+  if (low_memory) {
+    // Big fp16 graphs and a phone do not always agree. Turn off ORT's arena
+    // and memory pattern so a small chunk can still run without a SIGKILL.
+    ORT(ort->DisableCpuMemArena(so));
+    ORT(ort->DisableMemPattern(so));
+    ORT(ort->SetInterOpNumThreads(so, 1));
+  }
   ORT(ort->CreateSession(env, model, so, &session));
+  if (debug) fprintf(stderr, "la-tts: model=%s kind=%s threads=%d low_memory=%d\n", model, kind, threads, low_memory);
 
   if (inspect) {
     ORT(ort->GetAllocatorWithDefaultOptions(&alloc));
@@ -275,7 +285,14 @@ int main(int argc, char **argv) {
     float *style = read_floats(style_path, &style_count);
     long rows = (long)(style_count / 256);
     if (rows < 1) die("style file is too small");
-    if (style_row < 0) style_row = (long)(ids.n < rows ? ids.n : rows - 1);
+    // The Node side wraps the phoneme ids with boundary zeros. The style
+    // vector is indexed by the phoneme count *before* those boundaries, so
+    // subtract them rather than reading two rows too far into the voice.
+    if (style_row < 0) {
+      long tokens = (long)ids.n - 2;
+      if (tokens < 0) tokens = 0;
+      style_row = tokens < rows ? tokens : (long)rows - 1;
+    }
     if (style_row >= rows) style_row = (long)rows - 1;
     float *row = style + (size_t)style_row * 256;
     int64_t style_shape[2] = {1, 256};
@@ -310,6 +327,19 @@ int main(int argc, char **argv) {
   float *samples = NULL;
   ORT(ort->GetTensorMutableData(output, (void **)&samples));
   if (count == 0) die("model returned no samples");
+  if (debug) {
+    double sum = 0.0, peak = 0.0;
+    size_t bad = 0;
+    for (size_t i = 0; i < count; i++) {
+      float s = samples[i];
+      if (!isfinite(s)) { bad++; continue; }
+      double a = fabs((double)s);
+      if (a > peak) peak = a;
+      sum += (double)s * (double)s;
+    }
+    fprintf(stderr, "la-tts: samples=%zu peak=%.4f rms=%.4f nonfinite=%zu\n",
+            count, peak, sqrt(sum / (double)count), bad);
+  }
 
   write_wav(out, samples, (int64_t)count, rate, lead_ms, tail_ms);
   fprintf(stderr, "la-tts: wrote %s (%lld samples, %.2fs)\n", out,

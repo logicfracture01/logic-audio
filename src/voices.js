@@ -133,11 +133,22 @@ export function discoverKokoro(config = DEFAULT_CONFIG, { fresh = false } = {}) 
     consider(dir);
   }
 
+  // Prefer the highest-fidelity graph when several variants sit in the same
+  // directory. int8 weights are small, but they are the grainiest option.
+  const rank = (file) => {
+    const name = path.basename(file).toLowerCase();
+    if (/^model\.onnx$/.test(name)) return 0;
+    if (/fp16/.test(name) && !/q\d|uint8|quant/.test(name)) return 1;
+    if (/q8f16/.test(name)) return 2;
+    if (/uint8f16/.test(name)) return 3;
+    if (/quant|uint8/.test(name)) return 4;
+    if (/q4/.test(name)) return 5;
+    return 2;
+  };
   const best = new Map();
   for (const voice of found) {
     const previous = best.get(voice.name);
-    if (!previous) best.set(voice.name, voice);
-    else if (/quant|q8|uint8/i.test(voice.path) && !/quant|q8|uint8/i.test(previous.path)) best.set(voice.name, voice);
+    if (!previous || rank(voice.path) < rank(previous.path)) best.set(voice.name, voice);
   }
   kokoroCache = [...best.values()].sort((a, b) => a.name.localeCompare(b.name));
   return kokoroCache;

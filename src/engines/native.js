@@ -350,19 +350,20 @@ function synthesizeKokoroGroup({ ids, voice, config, runner, outFile, workDir })
   const idsFile = path.join(workDir, `kokoro-ids-${token}.i32`);
   writeIds(idsFile, ids);
   try {
-    runRunner(
-      runner,
-      [
-        "--model", voice.path,
-        "--kind", "kokoro",
-        "--ids", idsFile,
-        "--style", voice.stylePath,
-        "--out", outFile,
-        "--sample-rate", String(voice.sampleRate || 24000),
-        "--threads", String(config.kokoro?.threads || 4),
-      ],
-      config
-    );
+    const args = [
+      "--model", voice.path,
+      "--kind", "kokoro",
+      "--ids", idsFile,
+      "--style", voice.stylePath,
+      "--style-row", String(Math.max(0, ids.length - 2)),
+      "--out", outFile,
+      "--sample-rate", String(voice.sampleRate || 24000),
+      "--threads", String(config.kokoro?.threads || 4),
+    ];
+    // fp16/fp32 graphs need more memory than the int8 build. Disabling the
+    // ORT arena keeps a small chunk under Android's process limit.
+    if (/fp16|fp32|model\.onnx|uint8f16|q8f16/i.test(path.basename(voice.path))) args.push("--low-memory");
+    runRunner(runner, args, config);
   } finally {
     try {
       fs.unlinkSync(idsFile);
