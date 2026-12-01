@@ -26,8 +26,8 @@ subtitles, deterministic caching, and pluggable cloud voices.
 
 ## Demo
 
-**[Listen: demo/logic-audio-demo.mp3](demo/logic-audio-demo.mp3)** — 7.7 s,
-Kokoro-82M `am_michael`, `--preset narration`, mastered to −18.2 LUFS. Rendered
+**[Listen: demo/logic-audio-demo.mp3](demo/logic-audio-demo.mp3)** — 8.3 s,
+Kokoro-82M `am_michael` (q8f16), `--preset narration`, mastered to −18.4 LUFS. Rendered
 on the phone with the command below (the wav source was not committed):
 
 ```sh
