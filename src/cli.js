@@ -17,6 +17,8 @@ import {
   slugify,
   readStdin,
   nearest,
+  hash,
+  atomicWriteFile,
 } from "./util.js";
 import {
   loadConfig,
@@ -47,6 +49,16 @@ import {
 } from "./audio.js";
 import { Cache } from "./cache.js";
 import { writeSubtitles } from "./subtitles.js";
+import { Run, findRun, listRuns, cleanRuns, runsDir } from "./state.js";
+import {
+  resolveLimits,
+  limitConfig,
+  resolveDevice,
+  applyNice,
+  limitsSummary,
+  Deadline,
+  enforceOutputSize,
+} from "./limits.js";
 import * as out from "./output.js";
 import { c, banner, heading, table, kv, speechResult, progress } from "./ui.js";
 
@@ -234,7 +246,31 @@ function parseArgs(argv, spec = {}) {
 
 // ─────────────────────────── shared options ───────────────────────────
 
+const RUN_SPEC = {
+  resume: { type: "boolean" }, // --resume (last) or --resume=<id> or --resume=/path
+  state: { type: "optional" }, // --state PATH, or --no-state
+  fresh: { type: "boolean" }, // always start a new run
+};
+
+const LIMIT_SPEC = {
+  threads: { type: "string" },
+  "max-threads": { type: "string" },
+  memory: { type: "string" },
+  gpu: { type: "optional" },
+  "gpu-device": { type: "string" },
+  timeout: { type: "string" },
+  "engine-timeout": { type: "string" },
+  nice: { type: "string" },
+  retries: { type: "string" },
+  "max-chunks": { type: "string" },
+  "min-free-mb": { type: "string" },
+  "min-free-disk-mb": { type: "string" },
+  "max-output-mb": { type: "string" },
+};
+
 const OUTPUT_SPEC = {
+  ...RUN_SPEC,
+  ...LIMIT_SPEC,
   out: { alias: "o", type: "string" },
   voice: { type: "string" },
   engine: { type: "string" },
@@ -262,7 +298,6 @@ const OUTPUT_SPEC = {
   lexicon: { type: "string" },
   instructions: { type: "string" },
   "max-chars": { type: "string" },
-  threads: { type: "string" },
   "cache-dir": { type: "string" },
   text: { alias: "t", type: "string", multi: true },
   file: { type: "string" },
@@ -292,11 +327,6 @@ function commonAudioOpts(opts, config) {
   if (opts.engine) {
     const engines = ["auto", "piper", "native", "kokoro", "espeak", "openai", "elevenlabs", "http"];
     if (!engines.includes(opts.engine)) fail("E_USAGE", `unknown engine "${opts.engine}"`, `use: ${engines.join(", ")}`);
-  }
-  if (opts.threads !== undefined) {
-    const threads = Math.round(checkRange(parseNumber(opts.threads, "threads"), 1, 16, "threads"));
-    config.native = { ...config.native, threads };
-    config.kokoro = { ...config.kokoro, threads };
   }
   const presetName = opts.preset || opts.emotion || opts.style || null;
   if (presetName) getPreset(presetName, config);
@@ -391,18 +421,109 @@ function loadLexiconFor(opts, config) {
   return loadLexicon(config, null);
 }
 
+/** Resolve limits, apply the compute policy and start the run deadline. */
+function prepareRuntime(opts, cfg) {
+  const limits = resolveLimits(opts, cfg);
+  const config = limitConfig(cfg, limits);
+  const device = resolveDevice(limits, config);
+  config.native = {
+    ...(config.native || {}),
+    device: device.device,
+    deviceId: device.deviceId,
+    provider: device.provider,
+  };
+  const nice = applyNice(limits);
+  const deadline = new Deadline(limits.timeoutMs);
+  return { limits, config, device, nice, deadline };
+}
+
+function stateRequested(opts, cfg) {
+  if (opts.state === false) return false;
+  return cfg.state?.enabled !== false;
+}
+
+function beginRun(command, opts, cfg, { input = {}, options = {}, parts = null } = {}) {
+  if (!stateRequested(opts, cfg)) return null;
+  const run = Run.create({
+    command,
+    input,
+    options,
+    parts,
+    resume: opts.resume || null,
+    statePath: typeof opts.state === "string" ? opts.state : null,
+    fresh: !!opts.fresh,
+  });
+  if (!run.data.resumeCount) {
+    try {
+      cleanRuns({ keep: cfg.state?.keep ?? 20 });
+    } catch {
+      /* housekeeping must never break a render */
+    }
+  }
+  return run;
+}
+
+function failRun(run, command, err) {
+  if (!run) return err;
+  try {
+    run.fail(err);
+  } catch {
+    /* already failing */
+  }
+  const id = run.data.id;
+  err.runId = id;
+  err.stateDir = run.dir;
+  const resume = `--resume=${id}`;
+  err.hint = [err.hint, `resume with the same command plus ${resume}`, `state: ${run.dir}`].filter(Boolean).join("; ");
+  return err;
+}
+
+function finishRun(run, result) {
+  if (!run) return result;
+  try {
+    run.done(result);
+  } catch {
+    /* a completed render is more important than its journal */
+  }
+  return result;
+}
+
+function runNote(run, opts) {
+  if (!run || opts?.json || !ctx.verbose) return;
+  process.stderr.write(`  state ${run.dir}\n  resume --resume=${run.data.id}\n`);
+}
+
+function atomicJson(file, value) {
+  ensureDir(path.dirname(file));
+  atomicWriteFile(file, JSON.stringify(value, null, 2) + "\n");
+}
+
+/** Remove runtime-only keys before storing CLI options in a run fingerprint. */
+function stableOptions(opts) {
+  const skip = new Set([
+    "resume", "state", "fresh", "dryRun", "keepWork", "cacheDir", "play", "wait", "json", "quiet", "verbose",
+    "memory", "gpu", "gpu-device", "concurrency", "timeout", "engine-timeout", "nice", "retries", "max-chunks",
+    "min-free-mb", "min-free-disk-mb", "max-output-mb", "max-threads", "threads",
+  ]);
+  const out = {};
+  for (const [k, v] of Object.entries(opts)) if (!skip.has(k) && v !== undefined) out[k] = v;
+  return out;
+}
+
 function printWarnings(warnings) {
   if (ctx.json || ctx.quiet) return;
   for (const w of warnings || []) process.stderr.write(`  ${c.yellow("!")} ${w}\n`);
 }
 
-async function makeSpeech(text, opts, config, { onProgress = null } = {}) {
+async function makeSpeech(text, opts, config, { onProgress = null, run = null, limits = null, deadline = null, runPrefix = "" } = {}) {
   const audioOpts = commonAudioOpts(opts, config);
   audioOpts.out = resolveOutPath(opts.out, audioOpts.format);
   audioOpts.lexicon = loadLexiconFor(opts, config);
   audioOpts.dryRun = ctx.dryRun;
+  if (limits) audioOpts.limits = limits;
+  if (deadline) audioOpts.deadline = deadline;
   if (audioOpts.out === "-" && ctx.json) fail("E_USAGE", "cannot combine --json with -o -");
-  const result = await synthesizeSpeech({ text, opts: audioOpts, config, onProgress });
+  const result = await synthesizeSpeech({ text, opts: audioOpts, config, onProgress, run, runPrefix });
   return { result, audioOpts };
 }
 
@@ -485,22 +606,38 @@ COMMANDS.say = {
     if (!text || !String(text).trim()) {
       fail("E_NO_TEXT", "no text to speak", "pass text, --text, --file, or pipe it on stdin");
     }
-    const { result } = await makeSpeech(text, opts, cfg, {
-      onProgress: (i, total, prep) => {
-        if (!ctx.json && !ctx.quiet) progress(i, total, prep.engine === "piper" ? `piper · ${prep.voice.name}` : prep.engine);
-      },
-    });
-    addSubtitles(opts, result);
-    if (result.buffer) {
-      result.stdout = true;
-      process.stdout.write(result.buffer);
-      delete result.buffer;
-      if (!ctx.json) printSpeech(result, opts);
-      return result;
+    const rt = prepareRuntime(opts, cfg);
+    const run = ctx.dryRun
+      ? null
+      : beginRun("say", opts, cfg, {
+          input: { output: opts.out || null, format: opts.format || cfg.format, chars: String(text).length },
+          options: stableOptions(opts),
+          parts: { text: hash(text), cwd: process.cwd() },
+        });
+    try {
+      const { result } = await makeSpeech(text, opts, rt.config, {
+        run,
+        limits: rt.limits,
+        deadline: rt.deadline,
+        onProgress: (i, total, prep) => {
+          if (!ctx.json && !ctx.quiet) progress(i, total, prep.engine === "piper" ? `piper · ${prep.voice.name}` : prep.engine);
+        },
+      });
+      addSubtitles(opts, result);
+      if (result.buffer) {
+        result.stdout = true;
+        process.stdout.write(result.buffer);
+        delete result.buffer;
+        if (!ctx.json) printSpeech(result, opts);
+        return finishRun(run, result);
+      }
+      printSpeech(result, opts);
+      printWarnings(result.warnings);
+      runNote(run, opts);
+      return finishRun(run, result);
+    } catch (err) {
+      throw failRun(run, "say", err);
     }
-    printSpeech(result, opts);
-    printWarnings(result.warnings);
-    return result;
   },
 };
 
@@ -533,8 +670,19 @@ COMMANDS.script = {
       }
     }
     if (!source.trim()) fail("E_NO_TEXT", "the script is empty");
-    const audioOpts = commonAudioOpts(opts, cfg);
-    audioOpts.lexicon = loadLexiconFor(opts, cfg);
+    const rt = prepareRuntime(opts, cfg);
+    const run = ctx.dryRun
+      ? null
+      : beginRun("script", opts, cfg, {
+          input: { source: sourcePath === "-" ? "stdin" : path.resolve(expandHome(sourcePath)), chars: source.length, title: opts.title || null },
+          options: stableOptions(opts),
+          parts: { source: hash(source), cwd: process.cwd() },
+        });
+    try {
+    const audioOpts = commonAudioOpts(opts, rt.config);
+    audioOpts.limits = rt.limits;
+    audioOpts.deadline = rt.deadline;
+    audioOpts.lexicon = loadLexiconFor(opts, rt.config);
     audioOpts.dryRun = ctx.dryRun;
     const parsed = parseScript(source, audioOpts, cfg, {
       cast: opts.cast || [],
@@ -560,7 +708,13 @@ COMMANDS.script = {
               : `${opts.out.replace(/\.(wav|mp3|ogg|opus|flac)$/i, "")}.m4b`
             : `${slugify(title || "audiobook", "audiobook")}.m4b`;
       const target = path.resolve(expandHome(requested));
-      const work = fs.mkdtempSync(path.join(os.tmpdir(), "logic-audio-m4b-"));
+      const m4bDone = run?.step("m4b");
+      if (run?.reusable("m4b") && m4bDone?.file && fs.existsSync(m4bDone.file) && m4bDone.result) {
+        if (!ctx.json) log(`  ${c.green("✓")} ${c.bold(m4bDone.file)} ${c.gray("(resumed)")}`);
+        return finishRun(run, { ...m4bDone.result, output: m4bDone.file });
+      }
+      const work = run ? path.join(run.workDir, "m4b") : fs.mkdtempSync(path.join(os.tmpdir(), "logic-audio-m4b-"));
+      ensureDir(work);
       try {
         const wavs = [];
         const chapters = [];
@@ -571,7 +725,9 @@ COMMANDS.script = {
           const r = await synthesizeSpeech({
             items: chapter.items,
             opts: { ...audioOpts, out: wav, format: "wav", dryRun: ctx.dryRun },
-            config: cfg,
+            config: rt.config,
+            run,
+            runPrefix: `chapter-${String(i + 1).padStart(2, "0")}:`,
             onProgress: (current, totalCount, prep) => {
               if (!ctx.json && !ctx.quiet) progress(current, totalCount, `chapter ${i + 1} · ${prep.engine}`);
             },
@@ -602,7 +758,7 @@ COMMANDS.script = {
           };
           if (!ctx.json) log(`  ${c.bold("dry run")} would write ${target} with ${chapters.length} chapters`);
           printWarnings(result.warnings);
-          return result;
+          return finishRun(run, result);
         }
 
         const joined = path.join(work, "book.wav");
@@ -610,6 +766,7 @@ COMMANDS.script = {
         const metaFile = path.join(work, "chapters.txt");
         fs.writeFileSync(metaFile, buildFfmetadata({ title, chapters }));
         ensureDir(path.dirname(target));
+        if (run) run.beginStep("m4b", { target, chapters: chapters.length });
         const tmp = path.join(path.dirname(target), `.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}.m4b`);
         runFfmpeg(
           [
@@ -644,9 +801,10 @@ COMMANDS.script = {
           for (const ch of chapters) log(`  ${c.gray(String(ch.index).padStart(2))}  ${formatDuration(ch.start)}  ${ch.title}`);
           printWarnings(result.warnings);
         }
-        return result;
+        if (run) run.completeStep("m4b", { file: target, result });
+        return finishRun(run, result);
       } finally {
-        if (!opts["keep-work"]) fs.rmSync(work, { recursive: true, force: true });
+        if (!run && !opts["keep-work"]) fs.rmSync(work, { recursive: true, force: true });
       }
     }
 
@@ -673,7 +831,9 @@ COMMANDS.script = {
         const r = await synthesizeSpeech({
           items: chapter.items,
           opts: { ...audioOpts, out: outPath, dryRun: ctx.dryRun },
-          config: cfg,
+          config: rt.config,
+          run,
+          runPrefix: `chapter-${String(i + 1).padStart(2, "0")}:`,
           onProgress: (current, totalCount, prep) => {
             if (!ctx.json && !ctx.quiet) progress(current, totalCount, `chapter ${i + 1} · ${prep.engine}`);
           },
@@ -694,7 +854,7 @@ COMMANDS.script = {
       let indexFile = null;
       if (!ctx.dryRun) {
         indexFile = path.join(dir, "index.json");
-        fs.writeFileSync(indexFile, JSON.stringify({ title, chapters, totalDuration: Number(total.toFixed(3)) }, null, 2));
+        atomicJson(indexFile, { title, chapters, totalDuration: Number(total.toFixed(3)) });
       }
       const result = {
         title,
@@ -710,7 +870,7 @@ COMMANDS.script = {
         if (indexFile) log(`  ${c.gray(indexFile)}`);
         printWarnings(parsed.warnings);
       }
-      return result;
+      return finishRun(run, result);
     }
 
     const items = mergeChapterItems(parsed.chapters, { chapterPause });
@@ -719,7 +879,8 @@ COMMANDS.script = {
     const result = await synthesizeSpeech({
       items,
       opts: { ...audioOpts, out: outPath, dryRun: ctx.dryRun },
-      config: cfg,
+      config: rt.config,
+      run,
       onProgress: (i, total, prep) => {
         if (!ctx.json && !ctx.quiet) progress(i, total, prep.engine === "piper" ? `piper · ${prep.voice.name}` : prep.engine);
       },
@@ -732,11 +893,15 @@ COMMANDS.script = {
       result.stdout = true;
       process.stdout.write(result.buffer);
       delete result.buffer;
-      return result;
+      return finishRun(run, result);
     }
     printSpeech(result, opts, { title });
     printWarnings(result.warnings);
-    return result;
+    runNote(run, opts);
+    return finishRun(run, result);
+    } catch (err) {
+      throw failRun(run, "script", err);
+    }
   },
 };
 
@@ -744,6 +909,8 @@ COMMANDS.master = {
   summary: "Clean, loudness-normalize and export an existing recording",
   async run(args) {
     const spec = {
+      ...RUN_SPEC,
+      ...LIMIT_SPEC,
       out: { alias: "o", type: "string" },
       format: { alias: "f", type: "string" },
       "sample-rate": { type: "string" },
@@ -769,6 +936,7 @@ COMMANDS.master = {
     if (!positional.length) fail("E_USAGE", "master needs an audio file", "logic-audio master voice.wav -o mastered.wav");
     if (opts.out === "-" && ctx.json) fail("E_USAGE", "cannot combine --json with -o -");
     const cfg = config();
+    const rt = prepareRuntime(opts, cfg);
     const format = (opts.format || inferFormatFromOut(opts.out) || "wav").toLowerCase();
     if (!FORMATS[format]) fail("E_USAGE", `unsupported format "${format}"`);
     const inputs = positional.map((p) => path.resolve(expandHome(p)));
@@ -805,33 +973,67 @@ COMMANDS.master = {
       return plan;
     }
 
-    const work = fs.mkdtempSync(path.join(os.tmpdir(), "logic-audio-master-"));
+    const inputPrint = inputs.map((f) => {
+      try {
+        const st = fs.statSync(f);
+        return `${f}:${st.size}:${Math.round(st.mtimeMs)}`;
+      } catch {
+        return f;
+      }
+    });
+    const run = beginRun("master", opts, cfg, {
+      input: { inputs, output: targetOut, format },
+      options: stableOptions(opts),
+      parts: { inputs: hash(inputPrint.join("|")), cwd: process.cwd() },
+    });
+    try {
+    const done = run?.step("master");
+    if (run?.reusable("master") && done?.file && done.file !== "-" && fs.existsSync(done.file) && done.result) {
+      if (!ctx.json) log(`  ${c.green("✓")} ${c.bold(done.file)} ${c.gray("(resumed)")}`);
+      return finishRun(run, { ...done.result, output: done.file });
+    }
+    const work = run ? path.join(run.workDir, "master") : fs.mkdtempSync(path.join(os.tmpdir(), "logic-audio-master-"));
+    ensureDir(work);
     let source = inputs[0];
     try {
       if (opts["trim-silence"] || opts.concat) {
         const wavs = [];
         for (let i = 0; i < inputs.length; i++) {
           if (!opts.concat && i > 0) break;
-          const wav = path.join(work, `in-${i}.wav`);
+          const stepId = `convert:${i}`;
+          const wav = path.join(work, `in-${i}-${hash(inputPrint[i]).slice(0, 8)}.wav`);
+          if (run?.reusable(stepId) && run.step(stepId).file && fs.existsSync(run.step(stepId).file)) {
+            wavs.push(run.step(stepId).file);
+            continue;
+          }
+          if (run) run.beginStep(stepId, { input: inputs[i], file: wav });
           convertToWav(inputs[i], wav, { trimSilence: !!opts["trim-silence"] });
+          if (run) run.completeStep(stepId, { input: inputs[i], file: wav, bytes: fileSize(wav) });
           wavs.push(wav);
         }
         if (!opts.concat) source = wavs[0];
         else {
           const gapMs = opts.gap === undefined ? 0 : parsePause(opts.gap);
+          const joinedFile = path.join(work, "joined.wav");
+          if (run?.reusable("join") && fs.existsSync(run.step("join").file || "")) {
+            source = run.step("join").file;
+          } else {
+          if (run) run.beginStep("join", { file: joinedFile, inputs: wavs.length, gapMs });
           if (gapMs > 0) {
             const silence = path.join(work, "gap.wav");
-            writeSilence(gapMs, silence);
+            if (!fs.existsSync(silence)) writeSilence(gapMs, silence);
             const joined = [];
             wavs.forEach((w, i) => {
               if (i > 0) joined.push(silence);
               joined.push(w);
             });
-            source = path.join(work, "joined.wav");
+            source = joinedFile;
             concatWavs(joined, source);
           } else {
-            source = path.join(work, "joined.wav");
+            source = joinedFile;
             concatWavs(wavs, source);
+          }
+          if (run) run.completeStep("join", { file: source, inputs: wavs.length, gapMs });
           }
         }
       }
@@ -858,7 +1060,12 @@ COMMANDS.master = {
         totalDuration: duration(source),
         workDir: work,
       };
-      const mastered = master(source, outPath === "-" ? path.join(work, `mastered.${FORMATS[format].ext}`) : outPath, optsMaster);
+      const mastered = (() => {
+        if (run) run.beginStep("master", { source, output: outPath, format });
+        const m = master(source, outPath === "-" ? path.join(work, `mastered.${FORMATS[format].ext}`) : outPath, optsMaster);
+        enforceOutputSize(rt.limits, m.file);
+        return m;
+      })();
       const info = probe(mastered.file);
       const result = {
         output: outPath === "-" ? "-" : outPath,
@@ -878,6 +1085,7 @@ COMMANDS.master = {
         normalize: optsMaster.normalize,
         warnings: mastered.warning ? [mastered.warning] : [],
       };
+      if (run) run.completeStep("master", { file: outPath === "-" ? null : outPath, result });
       if (outPath === "-") {
         result.buffer = fs.readFileSync(mastered.file);
         process.stdout.write(result.buffer);
@@ -887,9 +1095,13 @@ COMMANDS.master = {
         log(`  ${c.green("✓")} ${c.bold(outPath)}  ${formatDuration(result.duration)}  ${bytes(result.bytes)}  ${c.gray(`${result.sourceLufs ?? "?"} → ${result.achievedLufs ?? "?"} LUFS (target ${result.targetLufs})`)}`);
         printWarnings(result.warnings);
       }
-      return result;
+      runNote(run, opts);
+      return finishRun(run, result);
     } finally {
-      if (!opts["keep-work"]) fs.rmSync(work, { recursive: true, force: true });
+      if (!run && !opts["keep-work"]) fs.rmSync(work, { recursive: true, force: true });
+    }
+    } catch (err) {
+      throw failRun(run, "master", err);
     }
   },
 };
@@ -931,6 +1143,7 @@ COMMANDS.voices = {
   summary: "List installed voices, or install Kokoro/Piper models",
   async run(args) {
     const spec = {
+      ...RUN_SPEC,
       engine: { type: "string" },
       install: { type: "string", multi: true },
       dir: { type: "string" },
@@ -975,25 +1188,43 @@ COMMANDS.voices = {
         log(kv([["voices", plan.wouldInstall.join(", ")], ["dir", plan.dir || "auto"]]));
         return plan;
       }
+      const run = beginRun("voices", opts, cfg, {
+        input: { install: opts.install, dir: opts.dir || null },
+        options: stableOptions(opts),
+        parts: null,
+      });
       const installed = [];
-      for (const name of opts.install) {
-        if (!ctx.json && !ctx.quiet) process.stderr.write(`  downloading ${name}…\n`);
-        const r = await installVoice(name, cfg, {
-          dir: opts.dir || null,
-          force: !!opts.force,
-          onProgress: ({ received, total, percent }) => {
-            if (!ctx.json && !ctx.quiet && total) {
-              process.stderr.write(
-                `\r  ${name}  ${String(Math.floor(percent ?? 0)).padStart(3)}%  ` +
-                  `${(received / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB   `
-              );
-            }
-          },
-        });
-        if (!ctx.json && !ctx.quiet) process.stderr.write(`\r  ${c.green("✓")} ${r.name} ${c.gray(r.skipped ? "(already installed)" : "")}\n`);
-        installed.push(r);
+      try {
+        for (const name of opts.install) {
+          const stepId = `install:${name}`;
+          const prev = run?.step(stepId);
+          if (run?.reusable(stepId) && prev?.result && (prev.result.files || []).every((f) => fs.existsSync(f))) {
+            installed.push({ ...prev.result, skipped: true, resumed: true });
+            if (!ctx.json && !ctx.quiet) process.stderr.write(`\r  ${c.green("✓")} ${prev.result.name} ${c.gray("(resumed)")}\n`);
+            continue;
+          }
+          if (!ctx.json && !ctx.quiet) process.stderr.write(`  downloading ${name}…\n`);
+          if (run) run.beginStep(stepId, { name });
+          const r = await installVoice(name, cfg, {
+            dir: opts.dir || null,
+            force: !!opts.force,
+            onProgress: ({ received, total, percent, resumed }) => {
+              if (!ctx.json && !ctx.quiet && total) {
+                process.stderr.write(
+                  `\r  ${name}  ${String(Math.floor(percent ?? 0)).padStart(3)}%  ` +
+                    `${(received / 1048576).toFixed(1)} / ${(total / 1048576).toFixed(1)} MB${resumed ? " (resumed)" : ""}   `
+                );
+              }
+            },
+          });
+          if (run) run.completeStep(stepId, { name, result: r, files: r.files });
+          if (!ctx.json && !ctx.quiet) process.stderr.write(`\r  ${c.green("✓")} ${r.name} ${c.gray(r.skipped ? "(already installed)" : "")}\n`);
+          installed.push(r);
+        }
+        return finishRun(run, { installed });
+      } catch (err) {
+        throw failRun(run, "voices", err);
       }
-      return { installed };
     }
     const voices = listVoices(cfg, { engine: opts.engine || null });
     const kokoro = voices.filter((v) => v.engine === "kokoro");
@@ -1062,6 +1293,24 @@ COMMANDS.doctor = {
     add("playback", hasPlayer(cfg), cfg.playback?.command || "termux-media-player", "pkg install termux-api");
     add("cache", true, new Cache({ enabled: true }).root);
     add("config", fs.existsSync(userConfigPath()), userConfigPath(), "logic-audio config init");
+    const limits = resolveLimits({}, cfg);
+    const resources = limitsSummary(limits, cfg);
+    const gpu = resources.effective.gpuAvailable;
+    add("gpu", true, gpu ? `ONNX Runtime GPU provider available (${limits.gpu})` : `CPU only (${limits.gpu})`, "install an ONNX Runtime CUDA/ROCm build to use --gpu on");
+    add(
+      "free memory",
+      resources.system.memory.freeMB >= limits.minFreeMB,
+      `${resources.system.memory.freeMB} MB free / ${resources.system.memory.totalMB} MB`,
+      "close other apps; the floor is limits.minFreeMB"
+    );
+    const diskFree = resources.system.disk.cwdFreeMB;
+    add(
+      "free disk",
+      diskFree == null || diskFree >= limits.minFreeDiskMB,
+      diskFree == null ? "unknown" : `${diskFree} MB free`,
+      "clear the cache or old runs; the floor is limits.minFreeDiskMB"
+    );
+    add("saved runs", true, String(listRuns({ limit: 1000 }).length), "logic-audio runs clean --keep 20");
 
     if (opts.synth) {
       const work = fs.mkdtempSync(path.join(os.tmpdir(), "logic-audio-doctor-"));
@@ -1098,7 +1347,7 @@ COMMANDS.doctor = {
       for (const ch of checks) log(`${ch.ok ? c.green("✓") : c.yellow("!")} ${ch.name.padEnd(12)} ${c.gray(ch.detail || "")}${ch.ok ? "" : ch.hint ? `\n  ${c.gray("→ " + ch.hint)}` : ""}`);
       log(`\n  ${failed.length ? c.yellow("some checks need attention") : c.green("everything needed for speech is ready")}`);
     }
-    return { checks, ok: failed.length === 0 };
+    return { checks, ok: failed.length === 0, resources, limits };
   },
 };
 
@@ -1180,6 +1429,79 @@ COMMANDS.config = {
   },
 };
 
+COMMANDS.runs = {
+  summary: "List, inspect and clean crash-recovery run journals",
+  async run(args) {
+    const spec = {
+      keep: { type: "string" },
+      all: { type: "boolean" },
+      failed: { type: "boolean" },
+      status: { type: "string" },
+      command: { type: "string" },
+      limit: { type: "string" },
+    };
+    const { opts, positional } = parseArgs(args, spec);
+    const action = positional[0] || "list";
+    if (action === "path") {
+      if (!ctx.json) log(runsDir());
+      return { dir: runsDir() };
+    }
+    if (action === "show" || action === "last") {
+      const ref = action === "last" ? "last" : positional[1] || "last";
+      const dir = findRun(ref, { command: opts.command || null });
+      if (!dir) fail("E_STATE", `run "${ref}" was not found`, "list them with: logic-audio runs");
+      let data;
+      try {
+        data = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
+      } catch (err) {
+        fail("E_STATE", `cannot read run state at ${dir}`, err.message);
+      }
+      if (!ctx.json) {
+        log(kv([
+          ["id", data.id],
+          ["status", data.status],
+          ["command", data.command],
+          ["created", data.createdAt],
+          ["updated", data.updatedAt],
+          ["progress", `${data.progress?.completed ?? 0}/${data.progress?.total ?? "?"} ${data.progress?.unit || ""}`],
+          ["steps", String(Object.keys(data.steps || {}).length)],
+          ["resumes", String(data.resumeCount || 0)],
+          ["dir", dir],
+        ]));
+        for (const art of data.artifacts || []) log(`  ${c.gray("artifact")} ${art.path}`);
+        if (data.error) log(`  ${c.red(data.error.code)} ${data.error.message}`);
+      }
+      return { ...data, dir };
+    }
+    if (action === "clean" || action === "prune") {
+      const keep = opts.keep === undefined ? 20 : Math.max(0, Math.round(parseNumber(opts.keep, "keep")));
+      const r = cleanRuns({ keep, all: !!opts.all, failed: !!opts.failed, dryRun: ctx.dryRun });
+      if (!ctx.json) log(`  ${c.green(ctx.dryRun ? "·" : "✓")} ${r.removed.length} run(s) ${ctx.dryRun ? "would be" : ""} removed · ${bytes(r.bytes)} · ${r.kept} kept`);
+      return { ...r, dryRun: ctx.dryRun || undefined };
+    }
+    if (action !== "list") fail("E_USAGE", `unknown runs action "${action}"`, "use: list, show, last, clean, path");
+    const limit = opts.limit === undefined ? null : Math.max(0, Math.round(parseNumber(opts.limit, "limit")));
+    const list = listRuns({ command: opts.command || null, status: opts.status || null, limit });
+    if (!ctx.json) {
+      if (!list.length) log(`  ${c.gray("no saved runs")}`);
+      else {
+        log(table(
+          ["id", "status", "what", "progress", "output", "updated"],
+          list.map((r) => [
+            r.id,
+            r.status,
+            r.command,
+            `${r.doneSteps}/${r.steps}`,
+            r.output ? path.basename(r.output) : "—",
+            r.updatedAt ? r.updatedAt.replace("T", " ").slice(0, 19) : "",
+          ])
+        ));
+      }
+    }
+    return { runs: list, dir: runsDir() };
+  },
+};
+
 COMMANDS.capabilities = {
   summary: "Machine-readable feature list for agents",
   async run() {
@@ -1196,6 +1518,37 @@ COMMANDS.capabilities = {
         return { name, description: p.description, custom: !PRESETS[name] };
       }),
       formats: Object.keys(FORMATS),
+      recovery: {
+        state: "atomic run journal under <cache>/runs/<id> (state.json + journal.ndjson + work/)",
+        schema: 1,
+        resume: "--resume for the last interrupted run, --resume=<id> for a specific one; same input/options required",
+        statePath: "--state PATH (or --no-state)",
+        crashSafety: "atomic state writes, stale-lock recovery, per-chunk and per-chapter idempotent steps",
+        commands: ["runs list", "runs show <id>", "runs clean"],
+        downloads: "HTTP Range resume from <file>.part with sha256 verification and retries",
+      },
+      limits: limitsSummary(resolveLimits({}, cfg), cfg),
+      errors: {
+        E_USAGE: "bad arguments",
+        E_NO_TEXT: "no speakable text",
+        E_NOT_FOUND: "file or voice missing",
+        E_NO_VOICE: "voice/model not installed",
+        E_ENGINE: "engine, compile or GPU failure",
+        E_IO: "filesystem failure",
+        E_FFMPEG: "ffmpeg/ffprobe failure",
+        E_NETWORK: "download failure",
+        E_RESOURCE: "RAM or disk below the safety floor",
+        E_STATE: "run state missing, corrupted or for different input",
+        E_BUSY: "run or download is locked by another process",
+        E_LIMIT: "timeout, chunk or output-size limit reached",
+        E_INTERNAL: "unexpected failure",
+      },
+      exitCodes: EXIT,
+      docs: {
+        human: "https://raw.githubusercontent.com/logicfracture01/logic-audio/master/README.md",
+        agent: "https://raw.githubusercontent.com/logicfracture01/logic-audio/master/AGENT.md",
+        localAgent: "AGENT.md",
+      },
       markup: [
         "[pause 500] or [break 500ms]",
         "[rate 0.9] / [pitch -2] (semitones) / [volume -3] (dB) / [voice name]",
@@ -1212,6 +1565,11 @@ COMMANDS.capabilities = {
         "logic-audio analyze voice.wav",
         "logic-audio say \"[voice narrator] [pause 400] Chapter one.\" --engine kokoro",
         "logic-audio say \"A local neural voice.\" --engine piper",
+        "logic-audio say --file book.md -o book.wav --preset audiobook --resume",
+        "logic-audio say --file book.md -o book.wav --threads 1 --memory 900 --resume=<id>",
+        "logic-audio runs",
+        "logic-audio runs show last",
+        "logic-audio doctor --json",
       ],
     };
     if (!ctx.json) {
@@ -1283,6 +1641,7 @@ ${table(["command", "what it does"], [
   ["voices", "List voices, install Kokoro/Piper models (--install NAME)"],
   ["doctor", "Check ffmpeg, engines, voices and playback"],
   ["cache", "Stats / prune / clear the synthesis cache"],
+  ["runs", "List / inspect / clean resumable run journals"],
   ["config", "Show paths and settings, or create a config"],
   ["capabilities", "Machine-readable feature list (use --json)"],
   ["help [command]", "This help, or detailed help for one command"],
@@ -1297,6 +1656,30 @@ ${heading("Examples")}
   logic-audio voices --install kokoro
   logic-audio voices --install en_US-lessac-medium
   logic-audio master raw.wav -o clean.wav --lufs -16 --denoise
+  logic-audio say --file book.md -o book.wav --resume
+  logic-audio runs
+
+${heading("Crash recovery")}
+  Every long command writes a durable run journal under the cache and can be
+  resumed after a crash, OOM kill or Ctrl-C without redoing finished chunks:
+    --resume              resume the newest unfinished run of this command
+    --resume=<id>         resume a specific run
+    --state PATH          keep the journal somewhere else
+    --fresh               start a new run even if one is unfinished
+    --no-state            disable journals for this call
+  It refuses to mix different input/options into one run. List saved runs with
+  ${c.cyan("logic-audio runs")}; inspect one with ${c.cyan("logic-audio runs show <id>")}.
+
+${heading("Resource limits")}
+  --threads N           native graph threads (0 = engine default)
+  --memory MB           engine memory budget (admission + low-memory mode)
+  --gpu auto|off|on     use an installed ONNX Runtime GPU provider, or fail
+  --timeout SEC         whole-run deadline
+  --nice N              process priority 0..19
+  --retries N           extra attempts after a transient engine/OOM failure
+  --max-chunks N        refuse runaway plans
+  --min-free-mb N       RAM safety floor (default 64)
+  --max-output-mb N     refuse oversized output
 
 ${heading("Global flags")}
   --json, -j     JSON output (schema: {ok, command, data})
@@ -1378,6 +1761,22 @@ ${table(["option", "default", "what it does"], [
   ["--fade-in SEC", "0", "Fade the final master in"],
   ["--fade-out SEC", "0", "Fade the final master out"],
   ["--dry-run", "off", "Print the plan and timings, write nothing"],
+  ["--resume[=ID]", "off", "Resume the last unfinished run (or ID)"],
+  ["--state PATH", "auto", "Store the run journal at PATH"],
+  ["--fresh", "off", "Start a new run even if one is unfinished"],
+  ["--no-state", "off", "Disable the run journal for this call"],
+  ["--max-threads N", "CPU count", "Hard ceiling for native threads"],
+  ["--memory MB", "auto", "Engine memory budget; low-memory mode below 2 GB"],
+  ["--gpu auto|off|on", "auto", "Use an ONNX Runtime GPU provider"],
+  ["--gpu-device N", "0", "GPU device id"],
+  ["--timeout SEC", "0", "Whole-run deadline"],
+  ["--engine-timeout SEC", "engine", "Per-engine-call deadline"],
+  ["--nice N", "0", "Lower process priority (0..19)"],
+  ["--retries N", "1", "Extra attempts after a transient failure"],
+  ["--max-chunks N", "4000", "Refuse plans longer than this"],
+  ["--min-free-mb N", "64", "RAM safety floor"],
+  ["--min-free-disk-mb N", "200", "Disk safety floor"],
+  ["--max-output-mb N", "0", "Refuse outputs larger than this"],
 ])}
 
 ${heading("Examples")}
@@ -1512,6 +1911,24 @@ ${heading("logic-audio cache")}
   prune             delete oldest entries (--max 512, or --max-size 512MB)
   clear             remove the whole cache
   path              print the cache directory`,
+
+  runs: `${banner()}
+
+${heading("logic-audio runs")}
+  list (default)    saved run journals, newest first
+  show <id|last>    status, steps, artifacts and any error
+  clean             keep the newest 20 done runs (--keep N, --all, --failed)
+  path              print the run journal directory
+
+  A run journal is written atomically after every chunk or chapter, so a
+  crash, OOM kill or Ctrl-C can be resumed:
+    logic-audio say --file book.md -o book.wav --resume
+    logic-audio say --file book.md -o book.wav --resume=<id>
+    logic-audio script story.txt -o book.wav --resume
+    logic-audio master take.wav -o clean.wav --resume
+
+  --resume must repeat the same input and options; use --fresh to start over.
+  Failed and interrupted runs are never deleted by clean unless --failed.`,
 
   config: `${banner()}
 

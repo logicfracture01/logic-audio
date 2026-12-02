@@ -23,3 +23,6 @@ Thumbs.db
 
 # native runner build artifact (source lives in native/)
 native/bin/
+
+# local working notes
+.progress.md

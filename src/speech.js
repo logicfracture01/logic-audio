@@ -24,6 +24,7 @@ import {
 import { resolveVoice, voiceKey } from "./voices.js";
 import { Cache } from "./cache.js";
 import { synthesize } from "./engines/index.js";
+import { checkResources, enforceOutputSize, withRetry } from "./limits.js";
 import {
   processChunk,
   writeSilence,
@@ -347,7 +348,7 @@ function prepareItems(items, opts, config, resolution, lexicon) {
   return { prepared, nodes };
 }
 
-export async function synthesizeSpeech({ text, items: inputItems, opts = {}, config, onProgress = null, subtitles = null }) {
+export async function synthesizeSpeech({ text, items: inputItems, opts = {}, config, onProgress = null, subtitles = null, run = null, runPrefix = "" }) {
   const presetName = opts.preset || config.preset || "natural";
   const basePreset = getPreset(presetName, config);
   const lexicon = opts.lexicon || {};
@@ -374,10 +375,26 @@ export async function synthesizeSpeech({ text, items: inputItems, opts = {}, con
   const outPath = opts.out || path.join(process.cwd(), `speech.${FORMATS[format].ext}`);
   const toStdout = outPath === "-";
 
+  const limits = opts.limits || null;
+  const deadline = opts.deadline || null;
+  if (limits && !opts.dryRun) {
+    checkResources(limits, {
+      engine: prepared[0]?.engine || "piper",
+      chars: prepared.reduce((sum, p) => sum + p.chars, 0),
+      chunks: prepared.length,
+      threads: config.native?.threads || 2,
+      outputPath: toStdout ? null : outPath,
+    });
+  }
+
   const cache = new Cache({ dir: opts.cacheDir || null, enabled: opts.cache !== false });
-  const workDir = opts.workDir || path.join(cache.root, "tmp", `run-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
+  const prefixDir = runPrefix ? String(runPrefix).replace(/[^a-z0-9_-]+/gi, "-").replace(/-+$/g, "") : "";
+  const stepIdFor = (name) => (runPrefix ? `${runPrefix}${name}` : name);
+  const workDir = run
+    ? path.join(run.workDir, prefixDir)
+    : opts.workDir || path.join(cache.root, "tmp", `run-${process.pid}-${crypto.randomBytes(4).toString("hex")}`);
   ensureDir(workDir);
-  const cleanup = !opts.keepWork && !opts.workDir;
+  const cleanup = !run && !opts.keepWork && !opts.workDir;
 
   const normalize = opts.normalize !== false && config.normalize !== false;
   const lufs = opts.lufs ?? config.lufs ?? basePreset.lufs;
@@ -451,6 +468,11 @@ export async function synthesizeSpeech({ text, items: inputItems, opts = {}, con
   if (earlyCache) {
     const hit = cache.getFinal(finalKey, ext);
     if (hit) {
+      if (run) {
+        run.completeStep(stepIdFor("early-cache"), { finalKey, file: hit.file, source: "cache" });
+        run.setProgress({ completed: prepared.length, total: prepared.length, unit: "chunk" });
+        run.addArtifact({ kind: "output", path: outPath === "-" ? "-" : outPath, bytes: hit.meta?.bytes || fileSize(hit.file) });
+      }
       const result = finishFromCache(hit, { outPath, toStdout, format, sampleRate: outputRate, cache, presetName, mode, warnings });
       await maybePlay(result, opts, config);
       if (cleanup) safeRm(workDir);
@@ -459,58 +481,120 @@ export async function synthesizeSpeech({ text, items: inputItems, opts = {}, con
   }
 
   let speechSeen = 0;
-  let totalSpeech = prepared.length;
+  const totalSpeech = prepared.length;
   let cachedChunks = 0;
+  let resumedChunks = 0;
+  // Test hook: deterministic mid-render crash without killing the process.
+  const failAfter = Number(process.env.LOGIC_AUDIO_TEST_FAIL_AFTER || 0);
+  if (run) run.setProgress({ completed: 0, total: totalSpeech, unit: "chunk" });
 
   try {
   for (const node of nodes) {
     if (node.kind === "pause") {
       const file = path.join(workDir, `silence-${node.ms}.wav`);
-      if (!fs.existsSync(file)) writeSilence(node.ms, file, INTERNAL_RATE);
+      if (!fs.existsSync(file)) {
+        const tmp = `${file}.tmp-${process.pid}.wav`;
+        writeSilence(node.ms, tmp, INTERNAL_RATE);
+        fs.renameSync(tmp, file);
+      }
       node.file = file;
       node.duration = node.ms / 1000;
       continue;
     }
     const prep = node.prep;
     speechSeen++;
+    const stepId = stepIdFor(`chunk:${prep.key}`);
+    const processed = path.join(workDir, `chunk-${prep.key}.wav`);
     let file = cache.getChunk(prep.key);
-    if (file) {
-      cachedChunks++;
-    } else {
-      // Each speech node needs its own work file. Using prep.id was wrong
-      // (it was never set), so every group overwrote the previous audio and
-      // the final join repeated the last group.
-      const raw = path.join(workDir, `raw-${speechSeen}.wav`);
-      await synthesize({
-        engine: prep.engine,
-        text: prep.text,
-        voice: prep.voice,
-        config,
-        outFile: raw,
-        workDir,
-        instructions: opts.instructions,
-        provider: prep.providerName,
-      });
-      const processed = path.join(workDir, `chunk-${speechSeen}.wav`);
-      processChunk(raw, processed, {
-        rate: prep.rate,
-        pitch: prep.pitch,
-        volume: prep.volume,
-        lowpass: prep.lowpass,
-        sampleRate: INTERNAL_RATE,
-        trimSilence: true,
-      });
-      safeUnlink(raw);
-      cache.putChunk(prep.key, processed);
+    let from = "cache";
+
+    if (!file && run?.reusable(stepId) && run.step(stepId)?.file && usableAudio(run.step(stepId).file)) {
+      file = run.step(stepId).file;
+      from = "resume";
+    }
+    if (!file && !run && fs.existsSync(processed) && usableAudio(processed)) {
       file = processed;
+      from = "work";
+    }
+    if (file) {
+      if (from === "cache") cachedChunks++;
+      else resumedChunks++;
+      if (run && !run.reusable(stepId)) {
+        run.completeStep(stepId, { chunkKey: prep.key, file, source: from, duration: probe(file).duration });
+      }
+      if (cache.enabled && from !== "cache") cache.putChunk(prep.key, file);
+    } else {
+      if (deadline) deadline.check("render");
+      if (run) run.beginStep(stepId, { chunkKey: prep.key, chars: prep.chars, text: preview(prep.text), engine: prep.engine });
+      // Each speech node needs its own work file; key by the content hash so a
+      // resumed run can find exactly the chunks that were already finished.
+      const raw = path.join(workDir, `raw-${prep.key.slice(0, 16)}-${process.pid}.wav`);
+      const processedTmp = `${processed}.tmp-${process.pid}.wav`;
+      let synthConfig = config;
+      try {
+        await withRetry(
+          async (attempt) => {
+            if (deadline) deadline.check("render");
+            synthConfig = attempt > 0 ? relaxedConfig(config) : config;
+            if (attempt > 0 && run) {
+              run.event("retry", {
+                step: stepId,
+                attempt,
+                threads: synthConfig.native?.threads,
+                kokoroThreads: synthConfig.kokoro?.threads,
+              });
+            }
+            await synthesize({
+              engine: prep.engine,
+              text: prep.text,
+              voice: prep.voice,
+              config: synthConfig,
+              outFile: raw,
+              workDir,
+              instructions: opts.instructions,
+              provider: prep.providerName,
+            });
+          },
+          {
+            attempts: limits?.retries || 0,
+            backoffMs: limits?.backoffMs || 1200,
+            onRetry: (err, attempt) => {
+              if (run) run.event("retry-scheduled", { step: stepId, attempt, code: err?.code, message: err?.message });
+            },
+          }
+        );
+        processChunk(raw, processedTmp, {
+          rate: prep.rate,
+          pitch: prep.pitch,
+          volume: prep.volume,
+          lowpass: prep.lowpass,
+          sampleRate: INTERNAL_RATE,
+          trimSilence: true,
+        });
+        fs.renameSync(processedTmp, processed);
+        file = processed;
+      } catch (err) {
+        if (run) run.failStep(stepId, err, { chunkKey: prep.key, text: preview(prep.text) });
+        throw err;
+      } finally {
+        safeUnlink(raw);
+        safeUnlink(processedTmp);
+      }
+      cache.putChunk(prep.key, processed);
+      if (run) run.completeStep(stepId, { chunkKey: prep.key, file: processed, source: "synthesized", duration: probe(processed).duration });
     }
     const info = probe(file);
     if (!info.hasAudio || !(info.duration > 0)) {
+      if (run) run.failStep(stepId, { code: "E_ENGINE", message: "no audio produced" }, { chunkKey: prep.key });
       fail("E_ENGINE", `no audio produced for: ${prep.text.slice(0, 60)}`, "try a different voice or engine");
     }
     node.file = file;
     node.duration = info.duration;
+    if (run) run.setProgress({ completed: speechSeen, total: totalSpeech, unit: "chunk", cached: cachedChunks, resumed: resumedChunks });
     if (onProgress) onProgress(speechSeen, totalSpeech, prep);
+    if (failAfter > 0 && speechSeen >= failAfter) {
+      fail("E_ENGINE", `injected test failure after chunk ${speechSeen}`, "unset LOGIC_AUDIO_TEST_FAIL_AFTER");
+    }
   }
 
   const files = nodes.map((n) => n.file);
@@ -578,6 +662,7 @@ export async function synthesizeSpeech({ text, items: inputItems, opts = {}, con
     sourceLufs: null,
     cached: false,
     chunksCached: cachedChunks,
+    chunksResumed: resumedChunks,
     chunkCount: totalSpeech,
     warnings,
     wordsApproximate: opts.words ? true : undefined,
@@ -586,27 +671,49 @@ export async function synthesizeSpeech({ text, items: inputItems, opts = {}, con
   if (earlyCache) {
     const hit = cache.getFinal(finalKey, ext);
     if (hit) {
+      if (run) run.completeStep(stepIdFor("early-cache"), { finalKey, file: hit.file, source: "cache" });
       const result = finishFromCache(hit, { outPath, toStdout, format, sampleRate: outputRate, cache, presetName, mode, warnings });
       await maybePlay(result, opts, config);
-      safeRm(workDir);
+      if (cleanup) safeRm(workDir);
       return result;
     }
   }
 
   const finalTmp = path.join(workDir, `final.${ext}`);
-  const mastered = master(joined, finalTmp, {
-    ...masterOpts,
-    totalDuration: joinedDuration,
-    workDir,
-  });
+  let finalFile = null;
+  let mastered = null;
+  const finalStep = run?.step(stepIdFor("final"));
+  if (run?.reusable(stepIdFor("final")) && finalStep?.file && usableAudio(finalStep.file) && finalStep.masterResult) {
+    finalFile = finalStep.file;
+    mastered = finalStep.masterResult;
+    run.event("final-reuse", { file: finalFile, finalKey });
+  } else {
+    if (run) run.beginStep(stepIdFor("final"), { finalKey, format, file: finalTmp });
+    if (deadline) deadline.check("master");
+    const rendered = master(joined, finalTmp, {
+      ...masterOpts,
+      totalDuration: joinedDuration,
+      workDir,
+    });
+    finalFile = finalTmp;
+    mastered = {
+      duration: round3(probe(finalFile).duration || joinedDuration),
+      sourceLufs:
+        rendered.measured && Number.isFinite(rendered.measured.integratedLufs) ? round1(rendered.measured.integratedLufs) : null,
+      achievedLufs: Number.isFinite(rendered.achievedLufs) ? round1(rendered.achievedLufs) : null,
+      truePeakDb: Number.isFinite(rendered.truePeakDb) ? round1(rendered.truePeakDb) : null,
+      targetMet: rendered.targetMet,
+      warning: rendered.warning || null,
+    };
+    if (run) run.completeStep(stepIdFor("final"), { file: finalFile, finalKey, masterResult: mastered });
+  }
 
-  const finalDuration = round3(probe(finalTmp).duration || joinedDuration);
+  const finalDuration = mastered.duration || round3(probe(finalFile).duration || joinedDuration);
   scaleSegments(segments, joinedDuration, finalDuration);
 
-  const sourceLufs =
-    mastered.measured && Number.isFinite(mastered.measured.integratedLufs) ? round1(mastered.measured.integratedLufs) : null;
-  const achievedLufs = Number.isFinite(mastered.achievedLufs) ? round1(mastered.achievedLufs) : null;
-  const truePeakDb = Number.isFinite(mastered.truePeakDb) ? round1(mastered.truePeakDb) : null;
+  const sourceLufs = mastered.sourceLufs;
+  const achievedLufs = mastered.achievedLufs;
+  const truePeakDb = mastered.truePeakDb;
   if (mastered.warning) warnings.push(mastered.warning);
 
   const result = {
@@ -628,19 +735,19 @@ export async function synthesizeSpeech({ text, items: inputItems, opts = {}, con
 
   if (toStdout) {
     result.output = "-";
-    result.buffer = fs.readFileSync(finalTmp);
+    result.buffer = fs.readFileSync(finalFile);
     result.bytes = result.buffer.length;
-    cache.putFinal(finalKey, finalTmp, meta, ext);
+    cache.putFinal(finalKey, finalFile, meta, ext);
   } else {
     ensureDir(path.dirname(outPath));
-    if (cache.enabled) {
-      cache.copyAtomic(finalTmp, outPath);
-      cache.putFinal(finalKey, finalTmp, meta, ext);
-    } else {
-      fs.copyFileSync(finalTmp, outPath);
-    }
+    // Always atomically stage: a killed process must never leave a truncated
+    // file at the path a caller is watching.
+    cache.copyAtomic(finalFile, outPath);
+    if (cache.enabled) cache.putFinal(finalKey, finalFile, meta, ext);
     result.bytes = fileSize(outPath);
+    if (limits) enforceOutputSize(limits, outPath);
   }
+  if (run) run.addArtifact({ kind: "output", path: toStdout ? "-" : outPath, bytes: result.bytes, duration: result.duration });
 
   if (subtitles) {
     result.subtitles = subtitles;
@@ -768,6 +875,29 @@ function scaleSegments(segments, from, to) {
 
 function round1(n) {
   return Math.round(n * 10) / 10;
+}
+
+function usableAudio(file) {
+  try {
+    if (!fs.statSync(file).isFile() || fs.statSync(file).size <= 44) return false;
+    const info = probe(file);
+    return !!(info.hasAudio && info.duration > 0);
+  } catch {
+    return false;
+  }
+}
+
+function preview(text) {
+  const s = String(text || "").replace(/\s+/g, " ").trim();
+  return s.length > 80 ? s.slice(0, 77) + "…" : s;
+}
+
+/** On a retry after an OOM kill, give the graph fewer threads and smaller arenas. */
+function relaxedConfig(config) {
+  const out = structuredClone(config);
+  out.native = { ...(out.native || {}), threads: Math.max(1, Math.floor((out.native?.threads || 2) / 2)), lowMemory: true };
+  out.kokoro = { ...(out.kokoro || {}), threads: Math.max(1, Math.floor((out.kokoro?.threads || 4) / 2)), lowMemory: true };
+  return out;
 }
 
 export function defaultOutputName(text, format = "wav") {

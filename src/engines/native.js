@@ -131,6 +131,7 @@ export function ensureRunner(config) {
     "-lonnxruntime",
     "-lm",
   ];
+  if (process.platform !== "darwin" && process.platform !== "win32") args.push("-ldl");
   const res = spawnSync(cc, args, { encoding: "utf8", timeout: 180000, maxBuffer: 16 * 1024 * 1024 });
   if (res.error) {
     try {
@@ -210,18 +211,25 @@ function phonemize(text, language, config, workDir) {
 }
 
 function piperIds(ipa, map) {
-  const ids = [1];
+  const pad = (map["_"] || [0])[0];
+  const tokens = [];
   const words = ipa.split(/\s+/).filter(Boolean);
   words.forEach((word, index) => {
-    if (index) ids.push(...(map[" "] || [3]));
+    if (index) tokens.push(...(map[" "] || [3]));
     for (const segment of word.split("|")) {
       for (const ch of segment) {
         const mapped = map[ch];
-        if (mapped) ids.push(...mapped);
+        if (mapped) tokens.push(...mapped);
       }
     }
   });
-  ids.push(2);
+  // Piper/VITS is trained on blank (pad) tokens between every phoneme. The
+  // duration predictor relies on that rhythm: without the padding the
+  // alignment collapses and the voice comes out roughly twice as fast and
+  // clipped. Keep the interspersed form.
+  const ids = [1];
+  for (const id of tokens) ids.push(pad, id);
+  ids.push(pad, 2);
   return ids;
 }
 
@@ -292,6 +300,12 @@ function vitsVoiceConfig(voice) {
   return { meta, language: meta?.espeak?.voice || voice.language || "en-us" };
 }
 
+function deviceArgs(config) {
+  const device = config.native?.device;
+  if (device !== "gpu") return [];
+  return ["--device", "gpu", "--device-id", String(config.native?.deviceId ?? 0)];
+}
+
 export function synthVits({ text, voice, config, outFile, workDir }) {
   if (!voice.path || !fs.existsSync(voice.path)) {
     fail("E_NO_VOICE", `voice model not found: ${voice.path || voice.name}`, "run: logic-audio voices");
@@ -307,18 +321,17 @@ export function synthVits({ text, voice, config, outFile, workDir }) {
   const idsFile = path.join(workDir, `native-ids-${token}.i32`);
   writeIds(idsFile, ids);
   try {
-    runRunner(
-      runner,
-      [
-        "--model", voice.path,
-        "--kind", "vits",
-        "--ids", idsFile,
-        "--out", outFile,
-        "--sample-rate", String(sampleRate),
-        "--threads", String(config.native?.threads || 2),
-      ],
-      config
-    );
+    const args = [
+      "--model", voice.path,
+      "--kind", "vits",
+      "--ids", idsFile,
+      "--out", outFile,
+      "--sample-rate", String(sampleRate),
+      "--threads", String(config.native?.threads || 2),
+      ...deviceArgs(config),
+    ];
+    if (config.native?.lowMemory) args.push("--low-memory");
+    runRunner(runner, args, config);
   } finally {
     try {
       fs.unlinkSync(idsFile);
@@ -369,10 +382,11 @@ function synthesizeKokoroGroup({ ids, voice, config, runner, outFile, workDir })
       "--out", outFile,
       "--sample-rate", String(voice.sampleRate || 24000),
       "--threads", String(config.kokoro?.threads || 4),
+      ...deviceArgs(config),
     ];
     // fp16/fp32 graphs need more memory than the int8 build. Disabling the
     // ORT arena keeps a small chunk under Android's process limit.
-    if (/fp16|fp32|model\.onnx|uint8f16|q8f16/i.test(path.basename(voice.path))) args.push("--low-memory");
+    if (config.kokoro?.lowMemory || /fp16|fp32|model\.onnx|uint8f16|q8f16/i.test(path.basename(voice.path))) args.push("--low-memory");
     runRunner(runner, args, config);
   } finally {
     try {

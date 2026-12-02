@@ -72,10 +72,10 @@ let failed = 0;
 let skipped = 0;
 const failures = [];
 
-function run(args, { input = "", timeout = 240000, cwd = work } = {}) {
+function run(args, { input = "", timeout = 240000, cwd = work, env: extraEnv = null } = {}) {
   const res = spawnSync(process.execPath, [bin, ...args], {
     cwd,
-    env,
+    env: extraEnv ? { ...env, ...extraEnv } : env,
     encoding: "utf8",
     input,
     timeout,
@@ -645,6 +645,29 @@ if (!canAudio) {
     assert(!fs.existsSync(dir), "dry run must not create the chapter directory");
   });
 
+  test("an interrupted render resumes without redoing finished chunks", () => {
+    const out = path.join(work, "resume.wav");
+    const text = "First part here.[pause 400] Second part here.[pause 400] Third part here.";
+    const first = json(["say", text, "--engine", "espeak", "--no-cache", "-o", out], {
+      env: { LOGIC_AUDIO_TEST_FAIL_AFTER: "1" },
+    });
+    equal(first.status, 4, "injected engine failure");
+    assert(first.body.error?.runId, "failure reports a resumable run id");
+    const again = json([
+      "say",
+      text,
+      "--engine",
+      "espeak",
+      "--no-cache",
+      "-o",
+      out,
+      `--resume=${first.body.error.runId}`,
+    ]);
+    equal(again.status, 0, "resume succeeds");
+    assert(again.body.data.chunksResumed >= 1, "at least one finished chunk was reused");
+    assert(fs.existsSync(out), "output written after resume");
+  });
+
   test("cache stats, prune and clear", () => {
     const stats = json(["cache"]);
     equal(stats.status, 0);
@@ -706,6 +729,16 @@ if (!canAudio) {
     skip("kokoro synthesis", "set LA_TEST_KOKORO=1 to enable");
   }
 }
+
+const stateSuite = spawnSync(process.execPath, [path.join(here, "state.js")], {
+  encoding: "utf8",
+  env: { ...process.env },
+});
+test("run journals, resume and resumable downloads", () => {
+  if (stateSuite.status !== 0) {
+    throw new Error(`test/state.js failed:\n${stateSuite.stdout || ""}${stateSuite.stderr || ""}`);
+  }
+});
 
 process.stdout.write(`\n${passed} passed, ${failed} failed, ${skipped} skipped\n`);
 if (failed) {

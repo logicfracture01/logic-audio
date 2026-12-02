@@ -14,6 +14,10 @@ multi-speaker script with chapters. It is built for automation: one-line text or
 stdin, long-text chunking, JSON with measured segment and word timings, SRT/VTT
 subtitles, deterministic caching, and pluggable cloud voices.
 
+**Agents:** read [AGENT.md](AGENT.md) for the stable command/JSON/exit-code
+contract, or fetch it directly:
+`curl -fsSL https://raw.githubusercontent.com/logicfracture01/logic-audio/master/AGENT.md`.
+
 > **Honest quality note.** `kokoro` (82M) is the default local engine and is a
 > large step up from the small Piper `medium` voices, but it is still a compact
 > open model, not a clone of ElevenLabs v3. `piper`/VITS remains the fast, tiny
@@ -68,8 +72,12 @@ logic-audio say --file demo/stress.txt --engine kokoro --voice am_michael \
 - Subtitles and timings: SRT, WebVTT, measured segment times, approximate word times.
 - Two-level cache (processed chunks + final render) keyed by text, voice,
   performance and mastering options, with a size cap.
+- Crash-safe and resumable: every long render journals each finished chunk,
+  chapter and install, so `--resume` continues after a crash, OOM or Ctrl-C.
+- Resource governor: RAM/disk admission, thread caps, memory budget, nice,
+  GPU selection, deadlines, retries with backoff, chunk/output limits.
 - Voice installs show download progress and verify the SHA-256 published by
-  Hugging Face when it is available.
+  Hugging Face when it is available; interrupted downloads resume with `Range`.
 - Zero npm runtime dependencies. Node.js 18+. MIT.
 
 ## Install
@@ -264,6 +272,7 @@ logic-audio capabilities --json
 | `voices` | List voices, install Kokoro/Piper models, show the catalog |
 | `doctor` | Check ffmpeg, ONNX Runtime, engines, voices, playback and cache |
 | `cache` | Stats, prune, clear, path |
+| `runs` | List, inspect and clean resumable run journals |
 | `config` | Show resolved config, paths, or write a default config |
 | `capabilities` | Machine-readable feature list for agents |
 | `help [command]` | Overview or detailed command help |
@@ -273,6 +282,13 @@ Global flags: `--json`/`-j`, `--quiet`/`-q`, `--dry-run`, `--verbose`.
 `--dry-run` plans the work without writing audio, subtitles, chapter files,
 downloaded voices, cache entries or config changes. It also previews
 `master`, `voices --install`, `cache prune|clear` and `config init`.
+
+Recovery and resource flags work on every long command: `--resume[=ID]`,
+`--state PATH`, `--no-state`, `--fresh`, `--threads N`, `--memory MB`,
+`--gpu auto|off|on`, `--timeout SEC`, `--nice N`, `--retries N`,
+`--max-chunks N`, `--min-free-mb N`, `--min-free-disk-mb N` and
+`--max-output-mb N`. See [Crash recovery](#crash-recovery-and-resumable-runs)
+and [Resource limits](#resource-limits).
 
 ## `say` options
 
@@ -318,6 +334,17 @@ Run `logic-audio help say` for the full list. The ones that matter:
 | `--cache-dir PATH` | auto | Override the cache location |
 | `--max-chars N` | 320 | Longest chunk sent to an engine |
 | `--threads N` | config | Native model threads, `1–16`; lower on a memory-tight phone |
+| `--memory MB` | auto | Engine memory budget; enables low-memory mode when tight |
+| `--gpu auto\|off\|on` | `auto` | Use an installed ONNX Runtime GPU provider |
+| `--timeout SEC` | `0` | Whole-run deadline (`0` = none) |
+| `--engine-timeout SEC` | engine | Per-engine-call deadline |
+| `--nice N` | `0` | Lower process priority (`0–19`) |
+| `--retries N` | `1` | Extra attempts after a transient engine/OOM failure |
+| `--max-chunks N` | 4000 | Refuse a runaway plan |
+| `--min-free-mb N` | 64 | Refuse to start below this much free RAM |
+| `--min-free-disk-mb N` | 200 | Refuse to start below this much free disk |
+| `--max-output-mb N` | `0` | Refuse oversized output (`0` = no cap) |
+| `--resume[=ID]`, `--state PATH`, `--no-state`, `--fresh` | — | Crash recovery (see below) |
 | `--lexicon PATH` | auto | JSON pronunciation dictionary |
 | `--instructions TEXT` | — | Steer cloud voices (OpenAI) |
 
@@ -638,6 +665,9 @@ Useful environment variables:
 | `LOGIC_AUDIO_LEXICON` | Pronunciation dictionary path |
 | `LOGIC_AUDIO_FFMPEG`, `LOGIC_AUDIO_FFPROBE` | Binary overrides |
 | `LOGIC_AUDIO_ORT_PREFIX` | ONNX Runtime prefix |
+| `LOGIC_AUDIO_STATE` | `0`/`off` disables run journals |
+| `LOGIC_AUDIO_STATE_KEEP` | Finished runs kept by automatic cleanup (20) |
+| `LOGIC_AUDIO_CACHE_MAX` | Cache size cap in bytes |
 | `PIPER_VOICE_PATH` | Voice directory (Kokoro and Piper) |
 | `OPENAI_API_KEY`, `ELEVENLABS_API_KEY` | Provider keys |
 | `NO_COLOR` | Disable ANSI colour |
@@ -699,7 +729,7 @@ Every command accepts `--json` and returns one object on stdout:
 {
   "ok": true,
   "command": "say",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "elapsedMs": 18420,
   "warnings": [],
   "data": {
@@ -755,11 +785,13 @@ Errors keep the same envelope with `ok: false` and an `error` object:
 {
   "ok": false,
   "command": "say",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "error": {
-    "code": "E_NO_VOICE",
-    "message": "voice \"nope\" is not installed",
-    "hint": "run: logic-audio voices --install nope"
+    "code": "E_ENGINE",
+    "message": "ffmpeg failed (exit 234)",
+    "hint": "check the input file; resume with the same command plus --resume=20261202T161551-say-769e5f",
+    "runId": "20261202T161551-say-769e5f",
+    "stateDir": "/home/me/.cache/logic-audio/runs/20261202T161551-say-769e5f"
   }
 }
 ```
@@ -769,13 +801,17 @@ Exit codes:
 | Code | Meaning |
 | --- | --- |
 | 0 | Success |
-| 1 | Internal error |
-| 2 | Usage, text or option error |
-| 3 | File or voice not found |
-| 4 | Engine failure |
-| 5 | I/O error |
-| 6 | ffmpeg/ffprobe failure |
-| 7 | Network or provider failure |
+| 1 | Internal error (`E_INTERNAL`) |
+| 2 | Usage, text or option error (`E_USAGE`, `E_NO_TEXT`) |
+| 3 | File or voice not found (`E_NOT_FOUND`, `E_NO_VOICE`) |
+| 4 | Engine failure (`E_ENGINE`) |
+| 5 | I/O error (`E_IO`) |
+| 6 | ffmpeg/ffprobe failure (`E_FFMPEG`) |
+| 7 | Network or provider failure (`E_NETWORK`) |
+| 8 | RAM or disk below the safety floor (`E_RESOURCE`) |
+| 9 | Run state missing, corrupt or for different input (`E_STATE`) |
+| 10 | Run or download locked by another process (`E_BUSY`) |
+| 11 | Timeout, chunk or output-size limit reached (`E_LIMIT`) |
 
 ### Agent tips
 
@@ -785,6 +821,12 @@ Exit codes:
 - `-o -` streams audio bytes; do not combine it with `--json`.
 - Long inputs are safe: chunking is automatic and cached chunks make a retry
   after an edit cheap.
+- After a failure, read `error.runId` and retry with `--resume`: finished
+  chunks are reused, so a crash does not cost the whole render.
+- Use `runs --json` to poll status from a supervising process. A run is
+  `done`, `failed` or `interrupted`.
+- Set `--timeout`, `--max-chunks` and `--max-output-mb` when an agent runs
+  unattended; `E_LIMIT` is a clean, resumable stop rather than a hang.
 - `--no-cache` when the same text must be re-rendered with a changed voice
   model file or engine state that is not part of the key.
 - Every command is idempotent for the same inputs; when the cache is enabled,
@@ -814,6 +856,120 @@ logic-audio cache clear
 logic-audio cache path
 ```
 
+## Crash recovery and resumable runs
+
+Every `say`, `script`, `master` and `voices --install` call writes a durable
+run journal under `<cache>/runs/<id>/`:
+
+```text
+state.json      atomic snapshot (temp file, fsync, rename)
+journal.ndjson  append-only event log
+work/           chunk, chapter and intermediate audio
+lock            pid + host; stale locks from dead processes are recovered
+```
+
+Steps are content-keyed (`chunk:<hash>`, `chapter-01:final`,
+`install:<voice>`), so a resumed run reuses every finished chunk instead of
+starting over. A step left `running` by a dead process is marked `interrupted`
+and retried. The journal is updated after each step, not at the end.
+
+```sh
+# after a crash, OOM kill or Ctrl-C
+logic-audio say --file book.md -o book.wav --resume
+logic-audio script story.txt -o book.wav --resume=<id>
+logic-audio master take.wav -o clean.wav --resume
+
+# inspect what survived
+logic-audio runs
+logic-audio runs show last
+logic-audio runs show 20261202T161551-say-769e5f
+logic-audio runs clean --keep 20
+logic-audio runs path
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--resume` | Resume the newest unfinished run of this command |
+| `--resume=<id>` | Resume one specific run (also accepts a state path) |
+| `--state PATH` | Put the journal at PATH (implies `--resume` if it exists) |
+| `--no-state` | Do not write a journal for this call |
+| `--fresh` | Start a new run even if one is unfinished |
+
+The same input text and non-runtime options must be repeated: the journal
+stores a fingerprint and refuses (`E_STATE`) to mix two different requests.
+A JSON failure includes `error.runId` and `error.stateDir`, and its hint
+contains the exact `--resume=<id>` command. Failed and interrupted runs are
+never deleted by `runs clean` unless you pass `--failed`.
+
+Voice and model downloads resume too. A partial file is kept as `file.part`
+with a small `file.part.json` sidecar, the next attempt asks for the remaining
+bytes with an HTTP `Range` header, and the finished file is verified against
+the publisher's sha256 before it is renamed into place. A server that ignores
+`Range` is restarted cleanly rather than appended twice.
+
+## Resource limits
+
+The governor covers what actually breaks a long render on a small machine:
+RAM, disk, CPU threads, priority, timeouts, retries, chunk count and output
+size. Admission runs before synthesis; it refuses with `E_RESOURCE` when free
+RAM or disk is below the floor.
+
+```json
+{
+  "state": { "enabled": true, "keep": 20 },
+  "limits": {
+    "threads": 0,
+    "maxThreads": 0,
+    "memoryMB": 0,
+    "minFreeMB": 64,
+    "minFreeDiskMB": 200,
+    "timeoutMs": 0,
+    "engineTimeoutMs": 0,
+    "gpu": "auto",
+    "gpuDevice": 0,
+    "nice": 0,
+    "retries": 1,
+    "backoffMs": 1200,
+    "maxChunks": 4000,
+    "maxOutputMB": 0
+  }
+}
+```
+
+`threads: 0` keeps each engine's own default, capped by `maxThreads` and the
+CPU count (one core is left for the OS). `memoryMB` below roughly 2 GB puts the
+native runner in low-memory mode: the ORT arena and memory pattern are disabled
+and inter-op threads drop to one. A transient OOM halves the thread count and
+retries with backoff. `timeoutMs` is the whole-run deadline and
+`engineTimeoutMs` the per-call deadline; both fail with `E_LIMIT`.
+
+GPU selection is explicit:
+
+- `auto` (default) uses the CPU when ONNX Runtime is a CPU-only build.
+- `off` never asks for a GPU.
+- `on` fails loudly (`E_ENGINE`) unless a CUDA/ROCm provider shared library is
+  installed and loadable. It never silently pretends the CPU is a GPU.
+- `--gpu-device N` chooses the device id.
+
+```sh
+# a 1 GB phone: politeness, fewer threads, a 10 minute cap
+logic-audio say --file book.md -o book.wav \
+  --threads 2 --memory 900 --nice 10 --timeout 600 --resume
+
+# refuse a runaway or oversized job
+logic-audio say --file book.md --max-chunks 500 --max-output-mb 1024
+```
+
+Environment variables: `LOGIC_AUDIO_THREADS`, `LOGIC_AUDIO_MAX_THREADS`,
+`LOGIC_AUDIO_MEMORY_MB`, `LOGIC_AUDIO_MIN_FREE_MB`,
+`LOGIC_AUDIO_MIN_FREE_DISK_MB`,
+`LOGIC_AUDIO_TIMEOUT_SEC`, `LOGIC_AUDIO_ENGINE_TIMEOUT_SEC`,
+`LOGIC_AUDIO_GPU`, `LOGIC_AUDIO_GPU_DEVICE`, `LOGIC_AUDIO_NICE`,
+`LOGIC_AUDIO_RETRIES`, `LOGIC_AUDIO_MAX_CHUNKS`,
+`LOGIC_AUDIO_MAX_OUTPUT_MB`, `LOGIC_AUDIO_STATE`, `LOGIC_AUDIO_STATE_KEEP`
+and `LOGIC_AUDIO_CACHE_MAX`. `doctor` reports the resolved limits and current
+free memory/disk; `capabilities --json` includes the same block.
+
 ## Limitations
 
 - Local naturalness is bounded by the model. Kokoro-82M is strong for its size
@@ -840,6 +996,7 @@ logic-audio cache path
 ```sh
 node bin/logic-audio.js help
 node test/smoke.js
+node test/state.js                      # recovery + resumable downloads
 LA_TEST_PIPER=1 node test/smoke.js     # add one real VITS render
 LA_TEST_KOKORO=1 node test/smoke.js    # add one real Kokoro render
 ```
@@ -873,8 +1030,12 @@ src/text.js          Markdown cleanup, sentences, lexicon, word timings
 src/presets.js       performance and mastering presets
 src/voices.js        Kokoro/Piper/eSpeak discovery, aliases, install
 src/cache.js         chunk/final cache, stats, prune
+src/state.js         atomic run journal, lock, recovery, resume, runs
+src/limits.js        resource governor: RAM/disk/CPU/GPU/timeouts/retries
 src/subtitles.js     SRT/WebVTT cue rendering
 src/config.js        defaults, JSONC loading, env overrides
+test/state.js        crash-recovery and Range-download regression tests
+AGENT.md             compact, agent-first usage contract
 ```
 
 Zero npm runtime dependencies, ESM, Node 18+.

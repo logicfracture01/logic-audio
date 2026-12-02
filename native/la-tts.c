@@ -29,6 +29,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 #include <onnxruntime_c_api.h>
 
@@ -144,8 +147,8 @@ static double parse_double(const char *s, double def) {
 
 int main(int argc, char **argv) {
   const char *model = NULL, *kind = "vits", *ids_path = NULL, *out = NULL,
-             *style_path = NULL;
-  int rate = 22050, threads = 2, style_row = -1, inspect = 0, low_memory = 0, debug = 0;
+             *style_path = NULL, *device = "cpu";
+  int rate = 22050, threads = 2, style_row = -1, inspect = 0, low_memory = 0, debug = 0, device_id = 0;
   int lead_ms = 80, tail_ms = 100;
   double length_scale = 1.0, noise_scale = 0.667, noise_w = 0.8, speed = 1.0;
 
@@ -168,6 +171,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(a, "--tail-ms")) tail_ms = parse_int(v, 100), i++;
     else if (!strcmp(a, "--inspect")) inspect = 1;
     else if (!strcmp(a, "--low-memory")) low_memory = 1;
+    else if (!strcmp(a, "--device")) device = v, i++;
+    else if (!strcmp(a, "--device-id")) device_id = parse_int(v, 0), i++;
     else if (!strcmp(a, "--debug")) debug = 1;
     else die("unknown option %s", a);
   }
@@ -191,8 +196,48 @@ int main(int argc, char **argv) {
     ORT(ort->DisableMemPattern(so));
     ORT(ort->SetInterOpNumThreads(so, 1));
   }
+  if (!strcmp(device, "gpu") || !strcmp(device, "cuda") || !strcmp(device, "rocm")) {
+#ifndef _WIN32
+    // The core ONNX Runtime library is CPU-only; an installed GPU build ships
+    // its provider as a separate shared object. Load it explicitly so we can
+    // fail with a useful message instead of silently running on the CPU.
+    const char *libs[] = {
+      "libonnxruntime_providers_cuda.so",
+      "libonnxruntime_providers_cuda.dylib",
+      "libonnxruntime_providers_rocm.so",
+      "libonnxruntime_providers_rocm.dylib",
+      NULL
+    };
+    const char *symbols[] = {
+      "OrtSessionOptionsAppendExecutionProvider_CUDA",
+      "OrtSessionOptionsAppendExecutionProvider_CUDA",
+      "OrtSessionOptionsAppendExecutionProvider_ROCM",
+      "OrtSessionOptionsAppendExecutionProvider_ROCM",
+      NULL
+    };
+    void *handle = NULL;
+    void *sym = NULL;
+    for (int i = 0; libs[i] && !sym; i++) {
+      handle = dlopen(libs[i], RTLD_NOW | RTLD_GLOBAL);
+      if (handle) sym = dlsym(handle, symbols[i]);
+    }
+    if (!handle || !sym) {
+      die("GPU device requested but no ONNX Runtime GPU provider could be loaded "
+          "(set LD_LIBRARY_PATH or install a CUDA/ROCm build)");
+    }
+    typedef OrtStatus *(*AppendProviderFn)(OrtSessionOptions *, int);
+    AppendProviderFn append = (AppendProviderFn)sym;
+    OrtStatus *st = append(so, device_id);
+    if (st) {
+      const char *msg = ort->GetErrorMessage(st);
+      die("could not enable the GPU provider: %s", msg ? msg : "unknown error");
+    }
+#else
+    die("GPU device is not supported on this build");
+#endif
+  }
   ORT(ort->CreateSession(env, model, so, &session));
-  if (debug) fprintf(stderr, "la-tts: model=%s kind=%s threads=%d low_memory=%d\n", model, kind, threads, low_memory);
+  if (debug) fprintf(stderr, "la-tts: model=%s kind=%s threads=%d low_memory=%d device=%s\n", model, kind, threads, low_memory, device);
 
   if (inspect) {
     ORT(ort->GetAllocatorWithDefaultOptions(&alloc));

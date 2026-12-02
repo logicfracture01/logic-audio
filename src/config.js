@@ -25,6 +25,30 @@ export const DEFAULT_CONFIG = {
   internalRate: 44100,
   maxChunkChars: 320,
   voiceDirs: ["~/voices", "~/.local/share/piper", "./voices", "./piper-voices"],
+  state: {
+    // Durable run journals under <cache>/runs. They make a killed render
+    // resumable and keep resumable work files between attempts.
+    enabled: true,
+    keep: 20,
+    keepWork: true,
+  },
+  limits: {
+    threads: 0,
+    maxThreads: 0,
+    memoryMB: 0,
+    minFreeMB: 64,
+    concurrency: 1,
+    timeoutMs: 0,
+    engineTimeoutMs: 0,
+    gpu: "auto",
+    gpuDevice: 0,
+    nice: 0,
+    retries: 1,
+    backoffMs: 1200,
+    maxChunks: 4000,
+    minFreeDiskMB: 200,
+    maxOutputMB: 0,
+  },
   native: {
     // ONNX Runtime is the only native dependency. Point this at a directory
     // containing include/onnxruntime and lib/libonnxruntime.so if it is not
@@ -186,6 +210,9 @@ export function loadConfig(cwd = process.cwd()) {
   if (process.env.LOGIC_AUDIO_PRESET) config.preset = process.env.LOGIC_AUDIO_PRESET;
   if (process.env.LOGIC_AUDIO_FORMAT) config.format = process.env.LOGIC_AUDIO_FORMAT;
   if (process.env.LOGIC_AUDIO_LEXICON) config.lexiconPath = process.env.LOGIC_AUDIO_LEXICON;
+  if (process.env.LOGIC_AUDIO_STATE) config.state = { ...(config.state || {}), enabled: !/^(0|off|false|no)$/i.test(process.env.LOGIC_AUDIO_STATE) };
+  if (process.env.LOGIC_AUDIO_STATE_KEEP) config.state = { ...(config.state || {}), keep: Number(process.env.LOGIC_AUDIO_STATE_KEEP) };
+  if (process.env.LOGIC_AUDIO_CACHE_MAX) config.cacheMaxBytes = Number(process.env.LOGIC_AUDIO_CACHE_MAX);
 
   validateConfig(config);
   return config;

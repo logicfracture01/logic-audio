@@ -16,6 +16,12 @@ export class Cache {
     }
   }
 
+  /** Run journals and the compiled native runner are not synthesis cache. */
+  owns(file) {
+    const rel = path.relative(this.root, file);
+    return !rel.startsWith("runs" + path.sep) && !rel.startsWith("bin" + path.sep);
+  }
+
   shard(key) {
     return [key.slice(0, 2), key];
   }
@@ -96,8 +102,10 @@ export class Cache {
       }
       for (const e of list) {
         const p = path.join(dir, e.name);
-        if (e.isDirectory()) walk(p);
-        else if (e.isFile()) {
+        if (e.isDirectory()) {
+          if (dir === this.root && (e.name === "runs" || e.name === "bin")) continue;
+          walk(p);
+        } else if (e.isFile() && this.owns(p)) {
           try {
             const st = fs.statSync(p);
             entries.push({ path: p, bytes: st.size, mtime: st.mtimeMs });
@@ -142,8 +150,11 @@ export class Cache {
         return;
       }
       for (const e of list) {
-        if (e.isDirectory()) walk(path.join(dir, e.name));
-        else if (e.isFile()) {
+        if (e.isDirectory()) {
+          const p = path.join(dir, e.name);
+          if (dir === this.root && (e.name === "runs" || e.name === "bin")) continue;
+          walk(p);
+        } else if (e.isFile() && this.owns(path.join(dir, e.name))) {
           try {
             const st = fs.statSync(path.join(dir, e.name));
             entries.push({ path: path.join(dir, e.name), bytes: st.size, mtime: st.mtimeMs });

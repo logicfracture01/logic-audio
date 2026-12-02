@@ -1,6 +1,6 @@
 {
   "name": "logic-audio",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Studio-grade text-to-speech for AI agents: own ONNX runner, Kokoro and Piper voices, performance markup, mastering, scripts and JSON timings.",
   "type": "module",
   "bin": {
@@ -11,7 +11,8 @@
     "node": ">=18"
   },
   "scripts": {
-    "test": "node test/smoke.js"
+    "test": "node test/smoke.js",
+    "test:state": "node test/state.js"
   },
   "keywords": [
     "tts",
@@ -26,6 +27,8 @@
     "elevenlabs",
     "ai",
     "agent",
+    "resume",
+    "crash-recovery",
     "cli",
     "audio"
   ],

@@ -509,56 +509,195 @@ export async function installVoice(name, config = DEFAULT_CONFIG, { dir = null, 
   return { name: baseName, dir: targetDir, files: [onnxFile, jsonFile], checksums, skipped: false };
 }
 
-async function download(url, dest, onProgress) {
-  const tmp = `${dest}.tmp-${process.pid}`;
+async function download(url, dest, onProgress, { attempts = 4, backoffMs = 1000 } = {}) {
+  ensureDir(path.dirname(dest));
+  const part = `${dest}.part`;
+  const partMeta = `${part}.json`;
+  const lockFile = `${dest}.lock`;
+  const lock = acquireDownloadLock(lockFile, dest);
+  try {
+    let lastError = null;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      try {
+        return await downloadAttempt(url, dest, part, partMeta, onProgress);
+      } catch (err) {
+        lastError = err;
+        if (err?.code === "E_NETWORK" && /404|not found|not a piper/i.test(err.message)) break;
+        if (attempt + 1 < attempts) {
+          await new Promise((resolve) => setTimeout(resolve, backoffMs * (attempt + 1)));
+        }
+      }
+    }
+    throw lastError;
+  } finally {
+    try {
+      fs.unlinkSync(lockFile);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+async function downloadAttempt(url, dest, part, partMeta, onProgress) {
+  if (fileExists(dest)) return { bytes: fs.statSync(dest).size, sha256: null, verified: null, skipped: true };
+  let meta = null;
+  try {
+    meta = JSON.parse(fs.readFileSync(partMeta, "utf8"));
+  } catch {
+    meta = null;
+  }
+  let have = 0;
+  try {
+    have = fs.statSync(part).size;
+  } catch {
+    have = 0;
+  }
+  if (!meta || meta.url !== url) {
+    have = 0;
+    safeUnlink(part);
+    meta = { url, startedAt: new Date().toISOString(), total: null, sha256: null };
+    fs.writeFileSync(partMeta, JSON.stringify(meta));
+  }
+
+  const headers = {};
+  if (have > 0) headers.Range = `bytes=${have}-`;
   let res;
   try {
-    res = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(15 * 60 * 1000) });
+    res = await fetch(url, { redirect: "follow", headers, signal: AbortSignal.timeout(15 * 60 * 1000) });
   } catch (err) {
     fail("E_NETWORK", `cannot download ${url}`, err.message);
   }
-  if (!res.ok) {
+
+  if (res.status === 416 && have > 0 && meta.total && have === meta.total) {
+    return finishDownload(part, dest, partMeta, meta, have, onProgress, true);
+  }
+  if (!res.ok && res.status !== 206) {
     fail("E_NETWORK", `download failed (${res.status} ${res.statusText}): ${url}`, res.status === 404 ? "check the voice id with: logic-audio voices --catalog" : "");
   }
-  const total = Number(res.headers.get("content-length") || 0);
-  // Hugging Face publishes the LFS SHA-256 in x-linked-etag (quoted). Small
-  // files use a different ETag, so only verify a 64-character hex digest.
+  if (res.status === 200 && have > 0) {
+    // The server ignored Range: start over rather than appending a second copy.
+    safeUnlink(part);
+    have = 0;
+    meta.resumed = false;
+  }
+
   const etag = String(res.headers.get("x-linked-etag") || res.headers.get("etag") || "")
     .replace(/^W\//, "")
     .replace(/"/g, "")
     .trim()
     .toLowerCase();
   const expected = /^[0-9a-f]{64}$/.test(etag) ? etag : null;
-  const digest = crypto.createHash("sha256");
-  let received = 0;
+  const len = Number(res.headers.get("content-length") || 0);
+
+  if (res.status === 206) {
+    const range = String(res.headers.get("content-range") || "");
+    const m = range.match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
+    if (!m || Number(m[1]) !== have) {
+      safeUnlink(part);
+      fail("E_NETWORK", `server sent an unexpected range for ${url}`, `expected bytes=${have}-, got "${range}"`);
+    }
+    meta.total = m[3] === "*" ? have + len : Number(m[3]);
+    meta.sha256 = expected || meta.sha256 || null;
+    fs.writeFileSync(partMeta, JSON.stringify(meta));
+  } else {
+    meta.total = len || null;
+    meta.sha256 = expected || null;
+    meta.resumed = false;
+    fs.writeFileSync(partMeta, JSON.stringify(meta));
+    have = 0;
+  }
+
+  const total = meta.total || 0;
+  let received = have;
+  const resumedNow = have > 0;
   const body = Readable.fromWeb(res.body);
   body.on("data", (chunk) => {
     received += chunk.length;
-    digest.update(chunk);
-    if (onProgress) onProgress({ received, total, percent: total ? (received / total) * 100 : null, url });
+    if (onProgress) onProgress({ received, total, percent: total ? (received / total) * 100 : null, url, resumed: resumedNow });
   });
-  await pipeline(body, fs.createWriteStream(tmp));
-  if (total && received !== total) {
-    try {
-      fs.unlinkSync(tmp);
-    } catch {
-      /* ignore */
-    }
-    fail("E_NETWORK", `incomplete download: ${url} (${received} of ${total} bytes)`);
+  try {
+    await pipeline(body, fs.createWriteStream(part, { flags: have > 0 ? "a" : "w" }));
+  } catch (err) {
+    // A broken connection leaves the .part file in place; the next attempt
+    // resumes from its current size.
+    fail("E_NETWORK", `download interrupted: ${url}`, err.message);
   }
-  const sha256 = digest.digest("hex");
-  if (expected && expected !== sha256) {
-    try {
-      fs.unlinkSync(tmp);
-    } catch {
-      /* ignore */
-    }
-    fail("E_NETWORK", `checksum mismatch for ${url}`, `expected sha256 ${expected}, got ${sha256}`);
+
+  const size = fs.statSync(part).size;
+  if (meta.total && size !== meta.total) {
+    fail("E_NETWORK", `incomplete download: ${url} (${size} of ${meta.total} bytes)`, "run the command again to resume");
   }
-  fs.renameSync(tmp, dest);
-  return { bytes: received, sha256, verified: expected ? true : null };
+  return finishDownload(part, dest, partMeta, meta, size, onProgress, resumedNow);
 }
+
+function finishDownload(part, dest, partMeta, meta, size, onProgress, resumed) {
+  const sha256 = hashFile(part);
+  if (meta.sha256 && meta.sha256 !== sha256) {
+    safeUnlink(part);
+    safeUnlink(partMeta);
+    fail("E_NETWORK", `checksum mismatch for ${dest}`, `expected sha256 ${meta.sha256}, got ${sha256}`);
+  }
+  fs.renameSync(part, dest);
+  safeUnlink(partMeta);
+  return { bytes: size, sha256, verified: meta.sha256 ? true : null, resumed: !!resumed };
+}
+
+function hashFile(file) {
+  const h = crypto.createHash("sha256");
+  const fd = fs.openSync(file, "r");
+  try {
+    const buf = Buffer.allocUnsafe(1024 * 1024);
+    let n;
+    while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) h.update(buf.subarray(0, n));
+  } finally {
+    fs.closeSync(fd);
+  }
+  return h.digest("hex");
+}
+
+function safeUnlink(file) {
+  try {
+    fs.unlinkSync(file);
+  } catch {
+    /* ignore */
+  }
+}
+
+function acquireDownloadLock(file, dest) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(file, "wx", 0o600);
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }) + "\n");
+      fs.closeSync(fd);
+      return true;
+    } catch (err) {
+      if (err.code !== "EEXIST") fail("E_IO", `cannot lock download target: ${dest}`, err.message);
+      let held = null;
+      try {
+        held = JSON.parse(fs.readFileSync(file, "utf8"));
+      } catch {
+        held = null;
+      }
+      let alive = false;
+      if (held?.pid) {
+        try {
+          process.kill(held.pid, 0);
+          alive = held.pid !== process.pid;
+        } catch {
+          alive = false;
+        }
+      }
+      if (alive) fail("E_BUSY", `download target is already in use by pid ${held.pid}: ${dest}`, "wait for it to finish");
+      safeUnlink(file);
+    }
+  }
+  fail("E_BUSY", `could not lock download target: ${dest}`, "remove the .lock file if no download is running");
+}
+
 
 export function voiceModelDirs() {
   return [...new Set([path.join(os.homedir(), "voices"), path.join(os.homedir(), ".local", "share", "piper")])];
 }
+
+// Exported for the resume/download regression test.
+export const downloadFile = download;

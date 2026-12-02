@@ -3,7 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
 
-export const VERSION = "0.3.0";
+export const VERSION = "0.4.0";
 
 export const EXIT = {
   OK: 0,
@@ -14,6 +14,10 @@ export const EXIT = {
   IO: 5,
   FFMPEG: 6,
   NETWORK: 7,
+  RESOURCE: 8,
+  STATE: 9,
+  BUSY: 10,
+  LIMIT: 11,
 };
 
 export class LogicError extends Error {
@@ -45,6 +49,14 @@ export function exitCodeFor(err) {
       return EXIT.FFMPEG;
     case "E_NETWORK":
       return EXIT.NETWORK;
+    case "E_RESOURCE":
+      return EXIT.RESOURCE;
+    case "E_STATE":
+      return EXIT.STATE;
+    case "E_BUSY":
+      return EXIT.BUSY;
+    case "E_LIMIT":
+      return EXIT.LIMIT;
     default:
       return EXIT.INTERNAL;
   }

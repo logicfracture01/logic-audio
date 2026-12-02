@@ -59,6 +59,8 @@ export function emitError(command, err) {
       error: { code, message },
     };
     if (hint) envelope.error.hint = hint;
+    if (err?.runId) envelope.error.runId = err.runId;
+    if (err?.stateDir) envelope.error.stateDir = err.stateDir;
     process.stdout.write(JSON.stringify(envelope, null, 2) + "\n");
     return;
   }
