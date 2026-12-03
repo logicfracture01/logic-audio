@@ -1,0 +1,16 @@
+[package]
+name = "logic-audio"
+version = "0.4.0"
+edition = "2021"
+description = "Studio-grade text-to-speech for AI agents, ported to Rust"
+license = "MIT"
+
+[[bin]]
+name = "logic-audio"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

@@ -26,3 +26,6 @@ native/bin/
 
 # local working notes
 .progress.md
+
+# Rust build output
+rust/target/
