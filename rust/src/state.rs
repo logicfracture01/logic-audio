@@ -98,7 +98,7 @@ fn sanitize(value: &Value, depth: usize) -> Value {
         }),
         Value::Arr(items) => Value::Arr(items.iter().take(200).map(|v| sanitize(v, depth + 1)).collect()),
         Value::Obj(map) => {
-            let mut out = std::collections::BTreeMap::new();
+            let mut out = crate::json::ObjMap::new();
             for (k, v) in map {
                 let low = k.to_lowercase();
                 if low.contains("apikey")
@@ -548,7 +548,7 @@ impl Run {
             changed = true;
         }
         if let Some(steps) = self.data.get("steps").and_then(|v| v.as_object()).cloned() {
-            for (id, step) in steps {
+            for (id, step) in &steps {
                 let status = step.get("status").and_then(|v| v.as_str()).unwrap_or("");
                 if status == "running" {
                     let mut s = step.clone();
@@ -558,7 +558,7 @@ impl Run {
                         s.set("error", Value::Null);
                     }
                     if let Some(map) = self.data.get_mut("steps").and_then(|v| v.as_object_mut()) {
-                        map.insert(id, s);
+                        map.insert(id.clone(), s);
                     }
                     changed = true;
                 } else if status == "done" {
@@ -571,7 +571,7 @@ impl Run {
                                 json::s("artifact disappeared before resume"),
                             );
                             if let Some(map) = self.data.get_mut("steps").and_then(|v| v.as_object_mut()) {
-                                map.insert(id, s);
+                                map.insert(id.clone(), s);
                             }
                             changed = true;
                         }

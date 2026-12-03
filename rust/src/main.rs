@@ -45,7 +45,10 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+static DOCTOR_EXIT: AtomicBool = AtomicBool::new(false);
 use ui::Colors;
 use util::{
     bytes, ensure_dir, expand_home, format_duration, slugify, LogicError, Result, VERSION,
@@ -718,7 +721,11 @@ fn run() -> i32 {
     match result {
         Ok((command_name, data, warnings)) => {
             out.emit(&command_name, &data, &warnings);
-            0
+            if DOCTOR_EXIT.load(Ordering::SeqCst) {
+                6
+            } else {
+                0
+            }
         }
         Err(err) => {
             out.emit_error(&command, &err);
@@ -825,6 +832,13 @@ fn cmd_say(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
         );
     }
     let rt = prepare_runtime(&opts, &cfg)?;
+    let mut audio_opts = common_audio_opts(&opts, &rt.config)?;
+    audio_opts.out = Some(out_path(&opts, &audio_opts.format));
+    audio_opts.dry_run = dry_run;
+    audio_opts.json = out.json;
+    audio_opts.limits = Some(rt.limits.clone());
+    audio_opts.deadline = Some(rt.deadline.clone());
+    audio_opts.lexicon = load_lexicon_for(&opts, &rt.config)?;
     let run = if dry_run {
         None
     } else {
@@ -844,24 +858,23 @@ fn cmd_say(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
             ])),
         )?
     };
-    let mut audio_opts = common_audio_opts(&opts, &rt.config)?;
-    audio_opts.out = Some(out_path(&opts, &audio_opts.format));
-    audio_opts.dry_run = dry_run;
-    audio_opts.json = out.json;
-    audio_opts.limits = Some(rt.limits.clone());
-    audio_opts.deadline = Some(rt.deadline.clone());
 
     let mut run = run;
-    let result = synthesize_speech(
+    let result = match synthesize_speech(
         Some(&text),
         None,
         &audio_opts,
         &rt.config,
         run.as_mut(),
         "",
-    )?;
+    ) {
+        Ok(result) => result,
+        Err(err) => return Err(fail_run(run, "say", err)),
+    };
     let mut data = result.data;
-    add_subtitles(&opts, &mut data)?;
+    if let Err(err) = add_subtitles(&opts, &mut data) {
+        return Err(fail_run(run, "say", err));
+    }
     let warnings = warnings_of(&data);
     if let Some(buffer) = result.buffer {
         let mut stdout = std::io::stdout();
@@ -924,25 +937,6 @@ fn cmd_script(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
         return util::fail("E_NO_TEXT", "the script is empty", "");
     }
     let rt = prepare_runtime(&opts, &cfg)?;
-    let run = if dry_run {
-        None
-    } else {
-        begin_run(
-            "script",
-            &opts,
-            &cfg,
-            json::o(vec![
-                ("source", json::s(if source_path == "-" { "stdin".into() } else { PathBuf::from(expand_home(&source_path)).to_string_lossy().to_string() })),
-                ("chars", json::n(source.chars().count() as f64)),
-                ("title", opts.str("title").map(|v| json::s(v)).unwrap_or(Value::Null)),
-            ]),
-            stable_options(&opts),
-            Some(json::o(vec![
-                ("source", json::s(util::sha256(source.as_bytes()))),
-                ("cwd", json::s(util::cwd().to_string_lossy().to_string())),
-            ])),
-        )?
-    };
     let mut audio_opts = common_audio_opts(&opts, &rt.config)?;
     audio_opts.limits = Some(rt.limits.clone());
     audio_opts.deadline = Some(rt.deadline.clone());
@@ -979,6 +973,26 @@ fn cmd_script(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
             "pick one chaptered output",
         );
     }
+
+    let run = if dry_run {
+        None
+    } else {
+        begin_run(
+            "script",
+            &opts,
+            &cfg,
+            json::o(vec![
+                ("source", json::s(if source_path == "-" { "stdin".into() } else { PathBuf::from(expand_home(&source_path)).to_string_lossy().to_string() })),
+                ("chars", json::n(source.chars().count() as f64)),
+                ("title", opts.str("title").map(|v| json::s(v)).unwrap_or(Value::Null)),
+            ]),
+            stable_options(&opts),
+            Some(json::o(vec![
+                ("source", json::s(util::sha256(source.as_bytes()))),
+                ("cwd", json::s(util::cwd().to_string_lossy().to_string())),
+            ])),
+        )?
+    };
 
     let mut run = run;
     if opts.get("m4b").is_some() {
@@ -1816,14 +1830,12 @@ fn cmd_doctor(args: &[String], out: &Out) -> Result<Value> {
     let mut checks: Vec<Value> = Vec::new();
     macro_rules! add {
         ($name:expr, $ok:expr, $detail:expr, $hint:expr $(,)?) => {{
-            let mut obj = json::o(vec![
+            let obj = json::o(vec![
                 ("name", json::s($name)),
                 ("ok", json::b($ok)),
                 ("detail", json::s($detail)),
+                ("hint", json::s($hint)),
             ]);
-            if !$hint.is_empty() {
-                obj.set("hint", json::s($hint));
-            }
             checks.push(obj);
         }};
     }
@@ -1907,6 +1919,9 @@ fn cmd_doctor(args: &[String], out: &Out) -> Result<Value> {
         !c.get("ok").and_then(|v| v.as_bool()).unwrap_or(false)
             && needed.contains(&c.get("name").and_then(|v| v.as_str()).unwrap_or(""))
     }).count();
+    if failed_count > 0 {
+        DOCTOR_EXIT.store(true, Ordering::SeqCst);
+    }
     if !out.json {
         for ch in &checks {
             let ok = ch.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1927,7 +1942,7 @@ fn cmd_doctor(args: &[String], out: &Out) -> Result<Value> {
         ("checks", json::a(checks)),
         ("ok", json::b(failed_count == 0)),
         ("resources", resources.clone()),
-        ("limits", limits_summary(&limits, &cfg)),
+        ("limits", limits::limits_base(&limits)),
     ]))
 }
 

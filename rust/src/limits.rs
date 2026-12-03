@@ -299,7 +299,8 @@ pub fn memory_estimate(engine: &str, chars: usize, threads: i64) -> i64 {
 }
 
 pub fn free_disk_mb(dir: &Path) -> Option<i64> {
-    let out = Command::new("df").arg("-Pm").arg(dir).output().ok()?;
+    // POSIX `df -k` is portable (BusyBox's df has no -m); values are KiB.
+    let out = Command::new("df").arg("-P").arg("-k").arg(dir).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -309,7 +310,20 @@ pub fn free_disk_mb(dir: &Path) -> Option<i64> {
     if cols.len() < 4 {
         return None;
     }
-    cols[3].parse::<i64>().ok()
+    cols[3].parse::<i64>().ok().map(|kb| kb / 1024)
+}
+
+fn load_average() -> Vec<Value> {
+    std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .map(|text| {
+            text.split_whitespace()
+                .take(3)
+                .filter_map(|v| v.parse::<f64>().ok())
+                .map(json::n)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn system_snapshot() -> Value {
@@ -320,6 +334,7 @@ pub fn system_snapshot() -> Value {
             json::o(vec![
                 ("count", json::n(cpu_count() as f64)),
                 ("model", json::s(cpu_model())),
+                ("load", json::a(load_average())),
             ]),
         ),
         (
@@ -517,9 +532,8 @@ impl Deadline {
     }
 }
 
-pub fn limits_summary(limits: &Limits, config: &Value) -> Value {
-    let gpu = gpu_availability(config);
-    let mut out = json::o(vec![
+pub fn limits_base(limits: &Limits) -> Value {
+    json::o(vec![
         ("threads", json::n(limits.threads as f64)),
         ("maxThreads", json::n(limits.max_threads as f64)),
         ("memoryMB", json::n(limits.memory_mb as f64)),
@@ -535,7 +549,12 @@ pub fn limits_summary(limits: &Limits, config: &Value) -> Value {
         ("maxChunks", json::n(limits.max_chunks as f64)),
         ("minFreeDiskMB", json::n(limits.min_free_disk_mb as f64)),
         ("maxOutputMB", json::n(limits.max_output_mb as f64)),
-    ]);
+    ])
+}
+
+pub fn limits_summary(limits: &Limits, config: &Value) -> Value {
+    let gpu = gpu_availability(config);
+    let mut out = limits_base(limits);
     out.set(
         "effective",
         json::o(vec![

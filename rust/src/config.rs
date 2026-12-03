@@ -5,7 +5,6 @@ use crate::util::{
     cache_dir, config_dir, ensure_dir, expand_home, fail, file_exists, home_dir, io_err, which,
     Result,
 };
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -168,7 +167,7 @@ pub fn deep_merge(base: Value, extra: &Value) -> Value {
     }
     let mut out = match base {
         Value::Obj(m) => m,
-        _ => BTreeMap::new(),
+        _ => crate::json::ObjMap::new(),
     };
     if let Value::Obj(extra_map) = extra {
         for (k, v) in extra_map {
@@ -398,7 +397,7 @@ pub fn cache_path() -> PathBuf {
 pub fn redact(value: &Value) -> Value {
     match value {
         Value::Obj(map) => {
-            let mut out = BTreeMap::new();
+            let mut out = crate::json::ObjMap::new();
             for (k, v) in map {
                 if k.to_lowercase().contains("apikey")
                     || k.to_lowercase().contains("api_key")

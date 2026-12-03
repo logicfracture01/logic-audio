@@ -79,23 +79,27 @@ impl Voice {
     }
 
     pub fn key(&self) -> String {
+        // Match the Node implementation byte for byte so both runtimes share
+        // chunk/final cache entries and can resume each other's journals.
         let mtime = self
             .path
             .as_ref()
             .and_then(|p| fs::metadata(p).ok())
             .and_then(|m| m.modified().ok())
-            .map(|t| t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0).to_string())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| format!("{}", d.as_nanos() as f64 / 1_000_000.0))
             .unwrap_or_else(|| "0".into());
         let style_mtime = self
             .style_path
             .as_ref()
             .and_then(|p| fs::metadata(p).ok())
             .and_then(|m| m.modified().ok())
-            .map(|t| t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0).to_string())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| format!("{}", d.as_nanos() as f64 / 1_000_000.0))
             .unwrap_or_else(|| "0".into());
         sha256(
             format!(
-                "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
+                "{}{}{}{}{}{}{}{}{}",
                 self.engine,
                 self.name,
                 self.model.clone().unwrap_or_default(),

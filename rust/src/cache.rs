@@ -113,7 +113,7 @@ impl Cache {
             ensure_dir(parent)?;
         }
         fs::copy(file, &dest).map_err(|e| crate::util::io_err("cache copy failed", e))?;
-        atomic_write(&meta_path, (meta.pretty() + "\n").as_bytes())?;
+        atomic_write(&meta_path, meta.compact().as_bytes())?;
         Ok(())
     }
 

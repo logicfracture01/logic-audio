@@ -632,7 +632,7 @@ impl<'a> Grouping<'a> {
         } else {
             String::new()
         };
-        group.key = sha256_parts(&[
+        let key_parts = vec![
             "v2".to_string(),
             group.engine.clone(),
             group.voice.key(),
@@ -645,7 +645,11 @@ impl<'a> Grouping<'a> {
             espeak_spec,
             provider_spec,
             self.opts.instructions.clone().unwrap_or_default(),
-        ]);
+        ];
+        group.key = sha256_parts(&key_parts);
+        if std::env::var("LOGIC_AUDIO_DEBUG_KEY").is_ok() {
+            eprintln!("RUSTKEY {:?}", key_parts);
+        }
         self.nodes.push(PlanNode::Speech(self.groups.len()));
         self.groups.push(group);
     }
@@ -2141,12 +2145,11 @@ pub fn synthesize_speech(
 }
 
 fn master_opts_json(opts: &MasterOpts) -> String {
+    // Same key order as the Node implementation: this string is part of the
+    // final cache key, so ordering affects cache reuse across runtimes.
     json::o(vec![
-        ("format", json::s(&opts.format)),
-        ("sampleRate", json::n(opts.sample_rate)),
         ("lufs", json::n(opts.lufs)),
         ("truePeak", json::n(opts.true_peak)),
-        ("normalize", json::b(opts.normalize)),
         ("presence", json::n(opts.presence)),
         ("bass", json::n(opts.bass)),
         ("comp", json::n(opts.comp)),
@@ -2155,6 +2158,9 @@ fn master_opts_json(opts: &MasterOpts) -> String {
         ("room", json::s(&opts.room)),
         ("lowpass", json::n(opts.lowpass)),
         ("highpass", json::n(opts.highpass)),
+        ("normalize", json::b(opts.normalize)),
+        ("format", json::s(&opts.format)),
+        ("sampleRate", json::n(opts.sample_rate)),
         ("fadeIn", json::n(opts.fade_in)),
         ("fadeOut", json::n(opts.fade_out)),
     ])

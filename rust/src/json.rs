@@ -4,7 +4,69 @@
 //! complete: objects, arrays, strings with escapes, numbers, booleans, null and
 //! comments/trailing commas on input (config files allow them).
 
-use std::collections::BTreeMap;
+
+/// Insertion-ordered object map. JSON object order is not semantic, but
+/// matching the Node implementation's order keeps `config show`, cache keys
+/// and verbose output byte-for-byte comparable between the two runtimes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ObjMap(pub Vec<(String, Value)>);
+
+pub struct ObjIter<'a> {
+    inner: std::slice::Iter<'a, (String, Value)>,
+}
+
+impl<'a> Iterator for ObjIter<'a> {
+    type Item = (&'a String, &'a Value);
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next().map(|(k, v)| (k, v))
+    }
+}
+
+impl ObjMap {
+    pub fn new() -> Self {
+        ObjMap(Vec::new())
+    }
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
+        self.0.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+    pub fn insert(&mut self, key: String, value: Value) -> Option<Value> {
+        if let Some(slot) = self.0.iter_mut().find(|(k, _)| *k == key) {
+            return Some(std::mem::replace(&mut slot.1, value));
+        }
+        self.0.push((key, value));
+        None
+    }
+    pub fn remove(&mut self, key: &str) -> Option<Value> {
+        let idx = self.0.iter().position(|(k, _)| k == key)?;
+        Some(self.0.remove(idx).1)
+    }
+    pub fn iter(&self) -> ObjIter<'_> {
+        ObjIter { inner: self.0.iter() }
+    }
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.iter().map(|(k, _)| k)
+    }
+    pub fn values(&self) -> impl Iterator<Item = &Value> {
+        self.0.iter().map(|(_, v)| v)
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl<'a> IntoIterator for &'a ObjMap {
+    type Item = (&'a String, &'a Value);
+    type IntoIter = ObjIter<'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        ObjIter { inner: self.0.iter() }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -13,7 +75,7 @@ pub enum Value {
     Num(f64),
     Str(String),
     Arr(Vec<Value>),
-    Obj(BTreeMap<String, Value>),
+    Obj(ObjMap),
 }
 
 impl Value {
@@ -92,14 +154,14 @@ impl Value {
         }
     }
 
-    pub fn as_object(&self) -> Option<&BTreeMap<String, Value>> {
+    pub fn as_object(&self) -> Option<&ObjMap> {
         match self {
             Value::Obj(m) => Some(m),
             _ => None,
         }
     }
 
-    pub fn as_object_mut(&mut self) -> Option<&mut BTreeMap<String, Value>> {
+    pub fn as_object_mut(&mut self) -> Option<&mut ObjMap> {
         match self {
             Value::Obj(m) => Some(m),
             _ => None,
@@ -160,7 +222,7 @@ pub fn a(values: Vec<Value>) -> Value {
 }
 
 pub fn o(pairs: Vec<(&str, Value)>) -> Value {
-    let mut m = BTreeMap::new();
+    let mut m = ObjMap::new();
     for (k, v) in pairs {
         m.insert(k.to_string(), v);
     }
@@ -442,7 +504,7 @@ impl<'a> Parser<'a> {
 
     fn parse_object(&mut self) -> Result<Value, String> {
         self.pos += 1; // {
-        let mut map = BTreeMap::new();
+        let mut map = ObjMap::new();
         self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
