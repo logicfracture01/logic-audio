@@ -311,8 +311,8 @@ pub fn parse(text: &str) -> Result<Value, String> {
 
 /// Config files may contain // / /* */ comments and trailing commas.
 pub fn strip_comments(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
     let bytes = src.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     let mut in_string = false;
     let mut quote = b'"';
@@ -320,9 +320,9 @@ pub fn strip_comments(src: &str) -> String {
         let ch = bytes[i];
         let next = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
         if in_string {
-            out.push(ch as char);
+            out.push(ch);
             if ch == b'\\' && i + 1 < bytes.len() {
-                out.push(next as char);
+                out.push(next);
                 i += 2;
                 continue;
             }
@@ -335,7 +335,7 @@ pub fn strip_comments(src: &str) -> String {
         if ch == b'"' || ch == b'\'' {
             in_string = true;
             quote = ch;
-            out.push(ch as char);
+            out.push(ch);
             i += 1;
             continue;
         }
@@ -353,28 +353,51 @@ pub fn strip_comments(src: &str) -> String {
             i += 2;
             continue;
         }
-        out.push(ch as char);
+        out.push(ch);
         i += 1;
     }
-    // Remove trailing commas before } or ].
-    let mut result = String::with_capacity(out.len());
-    let chars: Vec<char> = out.chars().collect();
+
+    // Remove trailing commas before } or ], without touching string contents.
+    let mut result: Vec<u8> = Vec::with_capacity(out.len());
     let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == ',' {
+    let mut in_string = false;
+    let mut quote = b'"';
+    while i < out.len() {
+        let ch = out[i];
+        if in_string {
+            result.push(ch);
+            if ch == b'\\' && i + 1 < out.len() {
+                result.push(out[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == quote {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == b'"' || ch == b'\'' {
+            in_string = true;
+            quote = ch;
+            result.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == b',' {
             let mut j = i + 1;
-            while j < chars.len() && chars[j].is_whitespace() {
+            while j < out.len() && out[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if j < chars.len() && (chars[j] == '}' || chars[j] == ']') {
+            if j < out.len() && (out[j] == b'}' || out[j] == b']') {
                 i += 1;
                 continue;
             }
         }
-        result.push(chars[i]);
+        result.push(ch);
         i += 1;
     }
-    result
+    String::from_utf8(result).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 struct Parser<'a> {
@@ -590,5 +613,28 @@ mod tests {
     fn comments_and_commas() {
         let v = parse("{ // hi\n \"a\": 1, }").unwrap();
         assert_eq!(v.get("a").unwrap().as_i64(), Some(1));
+    }
+
+    #[test]
+    fn preserves_utf8_keys_and_values() {
+        // Phoneme tables and user configs contain raw non-ASCII keys.
+        let v = parse("{\"ə\": [59], \"ˈ\": [120], \"note\": \"naïve ☃\"}").unwrap();
+        assert_eq!(v.get("ə").unwrap().as_array().unwrap()[0].as_i64(), Some(59));
+        assert_eq!(v.get("ˈ").unwrap().as_array().unwrap()[0].as_i64(), Some(120));
+        assert_eq!(v.get("note").unwrap().as_str(), Some("naïve ☃"));
+    }
+
+    #[test]
+    fn utf8_survives_comment_and_comma_cleanup() {
+        let cleaned = strip_comments("{ \"ə\": [59], /* x */ \"z\": \"naïve\", }");
+        assert_eq!(cleaned, "{ \"ə\": [59],  \"z\": \"naïve\" }");
+        let v = parse(&cleaned).unwrap();
+        assert_eq!(v.get("ə").unwrap().as_array().unwrap()[0].as_i64(), Some(59));
+    }
+
+    #[test]
+    fn commas_inside_strings_are_kept() {
+        let v = parse("{\"a\": \"x,}\", \"b\": 1,}").unwrap();
+        assert_eq!(v.get("a").unwrap().as_str(), Some("x,}"));
     }
 }
