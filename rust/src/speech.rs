@@ -1676,19 +1676,21 @@ pub fn synthesize_speech(
                                     break;
                                 }
                                 Err(e) => {
-                                    if let Some(r) = run.as_deref_mut() {
-                                        r.event(
-                                            "retry-scheduled",
-                                            &json::o(vec![
-                                                ("step", json::s(&step_id)),
-                                                ("attempt", json::n(attempt as f64)),
-                                                ("code", json::s(&e.code)),
-                                                ("message", json::s(&e.message)),
-                                            ]),
-                                        );
-                                    }
+                                    let code = e.code.clone();
+                                    let message = e.message.clone();
                                     last_error = Some(e);
                                     if attempt < attempts {
+                                        if let Some(r) = run.as_deref_mut() {
+                                            r.event(
+                                                "retry-scheduled",
+                                                &json::o(vec![
+                                                    ("step", json::s(&step_id)),
+                                                    ("attempt", json::n((attempt + 1) as f64)),
+                                                    ("code", json::s(&code)),
+                                                    ("message", json::s(&message)),
+                                                ]),
+                                            );
+                                        }
                                         std::thread::sleep(std::time::Duration::from_millis(
                                             (backoff * (attempt + 1)).max(0) as u64,
                                         ));

@@ -1040,6 +1040,24 @@ AGENT.md             compact, agent-first usage contract
 
 Zero npm runtime dependencies, ESM, Node 18+.
 
+### Rust port
+
+`rust/` is a full, dependency-free Rust implementation of the same CLI. It
+shares the config/cache/run-journal formats with the Node version, so the two
+runtimes can reuse each other's cached audio and resume each other's runs.
+
+```sh
+cd rust
+cargo build --release
+rust/target/release/logic-audio doctor --synth
+cargo test
+```
+
+See [rust/README.md](rust/README.md) for build notes, runtime requirements and
+the current parity status. The Node implementation remains the reference while
+parity is finished; both accept the same commands, options, environment
+variables and JSON shapes.
+
 ## License
 
 MIT.

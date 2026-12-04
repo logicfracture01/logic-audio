@@ -6,6 +6,9 @@ should start with [README.md](README.md).
 
 - Repo: <https://github.com/logicfracture01/logic-audio>
 - Entry point: `node bin/logic-audio.js <command> [options]`
+- Rust port: `rust/target/release/logic-audio <command> [options]` (same
+  contract; build with `cd rust && cargo build --release`, see
+  [rust/README.md](rust/README.md))
 - Runtime: Node.js >= 18, ESM, zero npm dependencies
 - Local engines: Kokoro-82M and Piper/VITS through the bundled ONNX Runtime C
   runner; eSpeak-ng as fallback. Cloud: OpenAI, ElevenLabs.

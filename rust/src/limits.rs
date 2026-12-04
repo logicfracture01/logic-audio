@@ -524,7 +524,7 @@ impl Deadline {
         if self.active() && self.remaining() <= 0 {
             return fail(
                 "E_LIMIT",
-                format!("{label} exceeded the {}s timeout", self.ms / 1000),
+                format!("{label} exceeded the {}s timeout", ((self.ms as f64) / 1000.0).round() as i64),
                 "raise --timeout or split the job",
             );
         }

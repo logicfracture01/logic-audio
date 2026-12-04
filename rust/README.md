@@ -1,0 +1,86 @@
+# Logic Audio — Rust port
+
+A full Rust implementation of the Logic Audio CLI, built as a parallel crate
+next to the Node.js original. It is not a wrapper: command parsing, text
+markup, chunking, phonemization, the native ONNX runner, mastering, caching,
+run journals, resource limits and JSON output all live in this crate.
+
+The Node implementation stays in the repository as the reference
+implementation while parity is verified.
+
+## Build
+
+```sh
+cd rust
+cargo build --release
+```
+
+The binary is `rust/target/release/logic-audio`. No external crates are used;
+the build needs only a Rust toolchain (`pkg install rust` on Termux).
+
+Runtime requirements are the same as the Node CLI:
+
+- `ffmpeg` and `ffprobe`
+- `espeak-ng` for phonemization and fallback synthesis
+- ONNX Runtime `>= 1.16` (plus the Kokoro/Piper model files) for native voices
+- optional `termux-media-player` for `--play`
+
+ONNX Runtime is loaded at runtime with `dlopen`, searched in
+`LOGIC_AUDIO_ORT_PREFIX`, the `native.ortPrefix` config value,
+`$PREFIX/opt/ort`, `~/.local/ort`, then the usual system prefixes.
+
+```sh
+export LOGIC_AUDIO_ORT_PREFIX="$HOME/.local/ort"
+rust/target/release/logic-audio doctor --synth
+```
+
+## Usage
+
+The command surface is identical to `node bin/logic-audio.js`:
+
+```sh
+rust/target/release/logic-audio say "Hello." --engine espeak --voice en-us -o hello.wav
+rust/target/release/logic-audio say "Hello." --json
+rust/target/release/logic-audio script story.md --json
+rust/target/release/logic-audio master input.wav --json
+rust/target/release/logic-audio doctor --json
+```
+
+The same environment variables apply:
+
+- `LOGIC_AUDIO_CONFIG_DIR`, `LOGIC_AUDIO_CACHE_DIR`
+- `LOGIC_AUDIO_ORT_PREFIX`
+- `LOGIC_AUDIO_TEST_FAIL_AFTER` (mid-render crash hook)
+- `LOGIC_AUDIO_DEBUG_KEY=1` (print cache-key parts)
+- `NO_COLOR=1`
+
+Cache keys and run-journal fingerprints are byte-compatible with the Node
+implementation, so either runtime can reuse the other's cached audio and
+resume each other's interrupted runs.
+
+## Tests
+
+```sh
+cd rust
+cargo test
+```
+
+The suite includes unit tests for JSON, text and cache keys plus black-box CLI
+contract tests that run the built binary against isolated config/cache
+directories.
+
+## Parity notes
+
+- JSON key order, exit codes, help text and error envelopes match the Node CLI.
+- Unknown commands, missing files, invalid options, failure hints and resumable
+  runs match.
+- WAV/MP3/FLAC output and mastered audio are byte-identical for eSpeak input.
+- Native Kokoro PCM is not bit-identical to Node (different inference math),
+  but metadata, duration and byte size match. Node itself is not stable across
+  machines for native inference.
+- `doctor` reports a `rust` runtime check instead of `node`; this is the one
+  intentional schema difference.
+- OGG/Opus containers include a random stream serial in both runtimes, so those
+  bytes differ run-to-run and are not compared byte-for-byte.
+- The invalid-JSON config hint uses the crate's own parser wording rather than
+  V8's exact message.
