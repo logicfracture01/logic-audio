@@ -24,7 +24,7 @@ mod voices;
 
 use audio::{
     analyze_loudness, concat_wavs, convert_to_wav, duration, format_info, format_names,
-    has_ffmpeg, has_ffprobe, has_player, master, play_file, probe, run_ffmpeg, write_silence,
+    has_ffmpeg, has_ffprobe, has_player, master, probe, run_ffmpeg, write_silence,
     MasterOpts,
 };
 use cache::Cache;
@@ -905,13 +905,6 @@ fn cmd_say(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
         print_speech(out, &data, None);
         finish_run(run.as_mut(), &data);
         return Ok(data);
-    }
-    if !dry_run {
-        if let Some(file) = data.get("output").and_then(|v| v.as_str()) {
-            if audio_opts.play && file != "-" {
-                let _ = play_file(Path::new(file), &rt.config, audio_opts.wait);
-            }
-        }
     }
     print_speech(out, &data, None);
     print_warnings(out, &warnings);

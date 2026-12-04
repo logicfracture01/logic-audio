@@ -1481,7 +1481,7 @@ pub fn synthesize_speech(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let _ = play_file(Path::new(&file), config, opts.wait);
+                play_file(Path::new(&file), config, opts.wait)?;
             }
             if cleanup {
                 safe_rm(&work_dir);
@@ -1930,7 +1930,7 @@ pub fn synthesize_speech(
                     &warnings,
                 )?;
                 if opts.play && !to_stdout {
-                    let _ = play_file(Path::new(&out_path), config, opts.wait);
+                    play_file(Path::new(&out_path), config, opts.wait)?;
                 }
                 return Ok(result);
             }
@@ -2140,7 +2140,7 @@ pub fn synthesize_speech(
             safe_rm(&work_dir);
         }
         if opts.play && !to_stdout {
-            let _ = play_file(Path::new(&out_path), config, opts.wait);
+            play_file(Path::new(&out_path), config, opts.wait)?;
         }
         Ok(SpeechResult {
             data: base,
