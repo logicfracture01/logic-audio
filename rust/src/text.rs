@@ -320,62 +320,57 @@ fn replace_whole_words(text: &str, from: &str, to: &str) -> String {
         return text.to_string();
     }
     let chars: Vec<char> = text.chars().collect();
-    let lower: Vec<char> = chars.iter().flat_map(|c| c.to_lowercase()).collect();
     let mut out = String::new();
     let mut i = 0;
-    'outer: while i < chars.len() {
-        if is_word_char(chars[i]) {
-            out.push(chars[i]);
-            i += 1;
-            continue;
-        }
-        if !chars[i].is_whitespace() {
-            out.push(chars[i]);
-            i += 1;
-            continue;
-        }
-        // Try to match a pattern starting at i (whitespace insensitive).
-        let mut pos = i;
-        for (pi, part) in pattern.iter().enumerate() {
-            if pi > 0 {
-                let mut saw = false;
-                while pos < chars.len() && chars[pos].is_whitespace() {
-                    pos += 1;
-                    saw = true;
-                }
-                if !saw {
-                    out.push(chars[i]);
-                    i += 1;
-                    continue 'outer;
-                }
-            }
-            for ch in part.chars() {
-                if pos >= chars.len() {
-                    out.push(chars[i]);
-                    i += 1;
-                    continue 'outer;
-                }
-                let a = chars[pos].to_lowercase().next().unwrap_or(chars[pos]);
-                let b = ch.to_lowercase().next().unwrap_or(ch);
-                if a != b {
-                    out.push(chars[i]);
-                    i += 1;
-                    continue 'outer;
-                }
-                pos += 1;
+    while i < chars.len() {
+        // A match may only start at a word boundary: the previous character is
+        // not a letter or digit (JS `(?<![\p{L}\p{N}])`).
+        let starts_word = i == 0 || !chars[i - 1].is_alphanumeric();
+        if starts_word {
+            if let Some(end) = match_pattern(&chars, i, &pattern) {
+                out.push_str(to);
+                i = end;
+                continue;
             }
         }
-        let before_ok = i == 0 || !is_word_char(chars[i - 1]);
-        let after_ok = pos >= chars.len() || !is_word_char(chars[pos]);
-        if before_ok && after_ok {
-            out.push_str(to);
-            i = pos;
-        } else {
-            out.push(chars[i]);
-            i += 1;
-        }
+        out.push(chars[i]);
+        i += 1;
     }
     out
+}
+
+/// Try to match whitespace-separated words at `start`, case-insensitively.
+/// Returns the index just past the match, or None.
+fn match_pattern(chars: &[char], start: usize, pattern: &[&str]) -> Option<usize> {
+    let mut pos = start;
+    for (pi, part) in pattern.iter().enumerate() {
+        if pi > 0 {
+            let mut saw = false;
+            while pos < chars.len() && chars[pos].is_whitespace() {
+                pos += 1;
+                saw = true;
+            }
+            if !saw {
+                return None;
+            }
+        }
+        for ch in part.chars() {
+            if pos >= chars.len() {
+                return None;
+            }
+            let a: String = chars[pos].to_lowercase().collect();
+            let b: String = ch.to_lowercase().collect();
+            if a != b {
+                return None;
+            }
+            pos += 1;
+        }
+    }
+    // The next character must not continue the word.
+    if pos < chars.len() && chars[pos].is_alphanumeric() {
+        return None;
+    }
+    Some(pos)
 }
 
 fn is_word_char(c: char) -> bool {

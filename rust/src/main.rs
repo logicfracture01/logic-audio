@@ -857,12 +857,6 @@ fn cmd_say(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
         );
     }
     let rt = prepare_runtime(&opts, &cfg)?;
-    let mut audio_opts = common_audio_opts(&opts, &rt.config)?;
-    audio_opts.out = Some(out_path(&opts, &audio_opts.format));
-    audio_opts.dry_run = dry_run;
-    audio_opts.json = out.json;
-    audio_opts.limits = Some(rt.limits.clone());
-    audio_opts.deadline = Some(rt.deadline.clone());
     let run = if dry_run {
         None
     } else {
@@ -882,27 +876,26 @@ fn cmd_say(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
             ])),
         )?
     };
-
     let mut run = run;
-    audio_opts.lexicon = match load_lexicon_for(&opts, &rt.config) {
-        Ok(lexicon) => lexicon,
-        Err(err) => return Err(fail_run(run, "say", err)),
-    };
-    let result = match synthesize_speech(
+
+    let body = (|| -> Result<Value> {
+    let mut audio_opts = common_audio_opts(&opts, &rt.config)?;
+    audio_opts.out = Some(out_path(&opts, &audio_opts.format));
+    audio_opts.dry_run = dry_run;
+    audio_opts.json = out.json;
+    audio_opts.limits = Some(rt.limits.clone());
+    audio_opts.deadline = Some(rt.deadline.clone());
+    audio_opts.lexicon = load_lexicon_for(&opts, &rt.config)?;
+    let result = synthesize_speech(
         Some(&text),
         None,
         &audio_opts,
         &rt.config,
         run.as_mut(),
         "",
-    ) {
-        Ok(result) => result,
-        Err(err) => return Err(fail_run(run, "say", err)),
-    };
+    )?;
     let mut data = result.data;
-    if let Err(err) = add_subtitles(&opts, &mut data) {
-        return Err(fail_run(run, "say", err));
-    }
+    add_subtitles(&opts, &mut data)?;
     let warnings = warnings_of(&data);
     if let Some(buffer) = result.buffer {
         let mut stdout = std::io::stdout();
@@ -925,6 +918,11 @@ fn cmd_say(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
     run_note(out, run.as_ref());
     finish_run(run.as_mut(), &data);
     Ok(data)
+    })();
+    match body {
+        Ok(result) => Ok(result),
+        Err(err) => Err(fail_run(run.take(), "say", err)),
+    }
 }
 
 fn cmd_script(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
@@ -1085,9 +1083,14 @@ fn cmd_script(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
                 ("title", json::s(&chapter.title)),
                 ("output", d.get("output").cloned().unwrap_or(Value::Null)),
                 ("duration", json::n(duration)),
-                ("bytes", d.get("bytes").cloned().unwrap_or(json::n(0))),
-                ("segments", json::n(d.get("segments").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0) as f64)),
             ]);
+            if let Some(bytes) = d.get("bytes") {
+                obj.set("bytes", bytes.clone());
+            }
+            obj.set(
+                "segments",
+                json::n(d.get("segments").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0) as f64),
+            );
             if let Some(subs) = d.get("subtitles") {
                 obj.set("subtitles", subs.clone());
             }
@@ -1115,7 +1118,6 @@ fn cmd_script(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
             ("output", json::s(dir.to_string_lossy().to_string())),
             ("chapters", json::a(chapters)),
             ("totalDuration", json::n((total * 1000.0).round() / 1000.0)),
-            ("warnings", json::a(parsed.warnings.iter().map(|w| json::s(w)).collect())),
         ]);
         if !index_file.is_null() {
             result.set("index", index_file);
@@ -1123,6 +1125,10 @@ fn cmd_script(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
         if dry_run {
             result.set("dryRun", json::b(true));
         }
+        result.set(
+            "warnings",
+            json::a(parsed.warnings.iter().map(|w| json::s(w)).collect()),
+        );
         if !out.json {
             human(out, &format!("\n  {} · {} chapters · {}{}", title, parsed.chapters.len(), format_duration(total), if dry_run { "  (dry run)" } else { "" }));
         }

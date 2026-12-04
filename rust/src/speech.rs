@@ -1420,11 +1420,7 @@ pub fn synthesize_speech(
     }
 
     if to_stdout && opts.json {
-        return fail(
-            "E_USAGE",
-            "cannot combine --json with -o -",
-            "write to a file when asking for JSON",
-        );
+        return fail("E_USAGE", "cannot combine --json with -o -", "");
     }
 
     let mut final_parts: Vec<String> = vec!["final-v4".into()];
