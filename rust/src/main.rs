@@ -2478,8 +2478,9 @@ fn run_note(out: &Out, run: Option<&Run>) {
 
 fn help_text(out: &Out, args: &[String]) -> Value {
     let topic = args.first().map(|s| s.as_str()).unwrap_or("");
+    let colors = Colors::new();
     if !topic.is_empty() {
-        if let Some(text) = help_topic(topic) {
+        if let Some(text) = help_topic(colors, topic) {
             if !out.json {
                 human(out, &text);
             }
@@ -2489,7 +2490,6 @@ fn help_text(out: &Out, args: &[String]) -> Value {
     if out.json {
         return json::o(vec![("help", json::s("overview"))]);
     }
-    let colors = Colors::new();
     let dirs = voice_dirs(&load_cfg().unwrap_or_else(|_| json::o(vec![])));
     let dirs_text = if dirs.is_empty() {
         "~/voices".to_string()
@@ -2511,7 +2511,7 @@ fn help_text(out: &Out, args: &[String]) -> Value {
         vec!["version".to_string(), "Print the version".to_string()],
     ];
     let text = format!(
-        "{banner}\n\n  Studio-grade text-to-speech for AI agents and the terminal.\n  Local neural voices through Logic Audio's own ONNX runner: Kokoro-82M and\n  Piper/VITS, with eSpeak as a fallback and cloud voices when you want them.\n  Every utterance is cleaned, de-essed, EQ'd, compressed and loudness-mastered.\n\n{commands}\n{cmdtable}\n\n{examples_head}\n  logic-audio say \"Welcome to Logic Audio.\" -o hello.wav\n  echo \"A long article…\" | logic-audio say -o article.mp3 --preset audiobook --srt\n  logic-audio say \"One.[pause 600] Two.\" --voice en_US-lessac-medium --words\n  logic-audio script story.txt -o story.wav --cast alice=en_US-amy-medium\n  logic-audio voices --install kokoro\n  logic-audio voices --install en_US-lessac-medium\n  logic-audio master raw.wav -o clean.wav --lufs -16 --denoise\n  logic-audio say --file book.md -o book.wav --resume\n  logic-audio runs\n\n{recovery_head}\n  Every long command writes a durable run journal under the cache and can be\n  resumed after a crash, OOM kill or Ctrl-C without redoing finished chunks:\n    --resume              resume the newest unfinished run of this command\n    --resume=<id>         resume a specific run\n    --state PATH          keep the journal somewhere else\n    --fresh               start a new run even if one is unfinished\n    --no-state            disable journals for this call\n  It refuses to mix different input/options into one run. List saved runs with\n  logic-audio runs; inspect one with logic-audio runs show <id>.\n\n{limits_head}\n  --threads N           native graph threads (0 = engine default)\n  --memory MB           engine memory budget (admission + low-memory mode)\n  --gpu auto|off|on     use an installed ONNX Runtime GPU provider, or fail\n  --timeout SEC         whole-run deadline\n  --nice N              process priority 0..19\n  --retries N           extra attempts after a transient engine/OOM failure\n  --max-chunks N        refuse runaway plans\n  --min-free-mb N       RAM safety floor (default 64)\n  --max-output-mb N     refuse oversized output\n\n{global_head}\n  --json, -j     JSON output (schema: {{ok, command, data}})\n  --quiet, -q    No human output\n  --dry-run      Plan only, synthesize nothing\n  --verbose      Per-segment details\n\n{voice_head}\n  Presets: {presets}\n  Markup:  [pause 500] [rate 0.9] [pitch -2] [volume -3] [voice name]\n           [preset whisper] plus practical SSML (<break>, <prosody>, <voice>…)\n  Subtitles: --srt / --vtt / --words for agent-aligned captions.\n\n  Run logic-audio help say for every option.\n  Voices live in: {dirs_text}\n\n  The Rust port keeps the same commands, JSON schema and crash-recovery\n  journals as the Node implementation.",
+        "{banner}\n\n  Studio-grade text-to-speech for AI agents and the terminal.\n  Local neural voices through Logic Audio's own ONNX runner: Kokoro-82M and\n  Piper/VITS, with eSpeak as a fallback and cloud voices when you want them.\n  Every utterance is cleaned, de-essed, EQ'd, compressed and loudness-mastered.\n\n{commands}\n{cmdtable}\n\n{examples_head}\n  logic-audio say \"Welcome to Logic Audio.\" -o hello.wav\n  echo \"A long article…\" | logic-audio say -o article.mp3 --preset audiobook --srt\n  logic-audio say \"One.[pause 600] Two.\" --voice en_US-lessac-medium --words\n  logic-audio script story.txt -o story.wav --cast alice=en_US-amy-medium\n  logic-audio voices --install kokoro\n  logic-audio voices --install en_US-lessac-medium\n  logic-audio master raw.wav -o clean.wav --lufs -16 --denoise\n  logic-audio say --file book.md -o book.wav --resume\n  logic-audio runs\n\n{recovery_head}\n  Every long command writes a durable run journal under the cache and can be\n  resumed after a crash, OOM kill or Ctrl-C without redoing finished chunks:\n    --resume              resume the newest unfinished run of this command\n    --resume=<id>         resume a specific run\n    --state PATH          keep the journal somewhere else\n    --fresh               start a new run even if one is unfinished\n    --no-state            disable journals for this call\n  It refuses to mix different input/options into one run. List saved runs with\n  logic-audio runs; inspect one with logic-audio runs show <id>.\n\n{limits_head}\n  --threads N           native graph threads (0 = engine default)\n  --memory MB           engine memory budget (admission + low-memory mode)\n  --gpu auto|off|on     use an installed ONNX Runtime GPU provider, or fail\n  --timeout SEC         whole-run deadline\n  --nice N              process priority 0..19\n  --retries N           extra attempts after a transient engine/OOM failure\n  --max-chunks N        refuse runaway plans\n  --min-free-mb N       RAM safety floor (default 64)\n  --max-output-mb N     refuse oversized output\n\n{global_head}\n  --json, -j     JSON output (schema: {{ok, command, data}})\n  --quiet, -q    No human output\n  --dry-run      Plan only, synthesize nothing\n  --verbose      Per-segment details\n\n{voice_head}\n  Presets: {presets}\n  Markup:  [pause 500] [rate 0.9] [pitch -2] [volume -3] [voice name]\n           [preset whisper] plus practical SSML (<break>, <prosody>, <voice>…)\n  Subtitles: --srt / --vtt / --words for agent-aligned captions.\n\n  Run logic-audio help say for every option.\n  Voices live in: {dirs_text}\n",
         banner = ui::BANNER,
         commands = ui::heading(colors, "Commands"),
         cmdtable = ui::table(colors, &["command", "what it does"], &rows, "  "),
@@ -2527,41 +2527,134 @@ fn help_text(out: &Out, args: &[String]) -> Value {
     json::o(vec![("help", json::s("overview"))])
 }
 
-fn help_topic(topic: &str) -> Option<String> {
+fn help_row(a: &str, b: &str, d: &str) -> Vec<String> {
+    vec![a.to_string(), b.to_string(), d.to_string()]
+}
+
+fn help_topic(c: Colors, topic: &str) -> Option<String> {
     let banner = ui::BANNER;
     Some(match topic {
-        "say" => format!(
-            "{banner}\n\n  logic-audio say [text…]\n  Synthesize text into one mastered audio file. Text can be arguments, --text,\n  --file, or stdin. Markdown is cleaned automatically; --raw keeps it.\n\n  Options\n    -o, --out PATH       Output file, directory, or - for stdout (default speech.wav)\n    -f, --format FMT     wav, mp3, ogg, opus, flac (default wav)\n    -t, --text TEXT      Text to speak (repeatable)\n        --file PATH      Read text from a file (- for stdin)\n        --voice NAME     Kokoro/Piper model, espeak voice, alias, or cloud voice\n        --engine NAME    auto, kokoro, piper, native, espeak, openai, elevenlabs\n        --preset NAME    Performance + mastering preset (default natural)\n        --rate N         Speed multiplier 0.25–4 (pitch preserved)\n        --pitch N        Pitch shift in semitones -12…12\n        --volume N       Level in dB -60…12\n        --gap MS         Pause between sentences\n        --paragraph-gap MS  Pause between paragraphs\n        --lufs N         Loudness target (e.g. -16)\n        --true-peak N    True peak ceiling in dBTP (default -1.5)\n        --room SIZE      none, small, medium, large\n        --presence DB    Intelligibility EQ around 3 kHz\n        --bass DB        Warmth around 180 Hz\n        --srt, --vtt     Write subtitles next to the audio\n        --words          Word-level timings in JSON\n        --json, -j       Machine-readable result\n\n  Crash recovery\n    --resume, --resume=<id>, --state PATH, --fresh, --no-state\n\n  Resource limits\n    --threads, --memory, --gpu, --timeout, --nice, --retries, --max-chunks,\n    --min-free-mb, --max-output-mb\n\n  Examples\n    logic-audio say \"Hello there.\" -o hello.wav\n    echo \"Long text\" | logic-audio say -o read.mp3 --preset audiobook --srt\n    logic-audio say --file book.md -o book.wav --resume"
-        ),
+        "say" => {
+            let rows = vec![
+                help_row("-o, --out PATH", "speech.wav", "Output file, directory, or - for stdout"),
+                help_row("-f, --format FMT", "wav", "wav, mp3, ogg, opus, flac"),
+                help_row("-t, --text TEXT", "—", "Text to speak (repeatable)"),
+                help_row("--file PATH", "stdin", "Read text from a file (- for stdin)"),
+                help_row("--voice NAME", "first local", "Kokoro/Piper model, espeak voice, alias, or cloud voice"),
+                help_row("--engine NAME", "auto", "auto, kokoro, piper, native, espeak, openai, elevenlabs"),
+                help_row("--provider NAME", "—", "Cloud provider key from config"),
+                help_row("--model NAME", "—", "Cloud model id"),
+                help_row("--preset NAME", "natural", "Performance + mastering preset"),
+                help_row("--emotion NAME", "—", "Alias for --preset (e.g. calm, excited)"),
+                help_row("--style NAME", "—", "Alias for --preset"),
+                help_row("--rate N", "preset", "Speed multiplier 0.25–4 (pitch preserved)"),
+                help_row("--speed N", "—", "Alias for --rate"),
+                help_row("--pitch N", "preset", "Pitch shift in semitones -12…12"),
+                help_row("--volume N", "preset", "Level in dB -60…12"),
+                help_row("--gap MS", "preset", "Pause between sentences"),
+                help_row("--paragraph-gap MS", "preset", "Pause between paragraphs"),
+                help_row("--lufs N", "preset", "Loudness target (e.g. -16)"),
+                help_row("--true-peak N", "-1.5", "True peak ceiling in dBTP"),
+                help_row("--room SIZE", "preset", "none, small, medium, large"),
+                help_row("--presence DB", "preset", "Intelligibility EQ around 3 kHz"),
+                help_row("--bass DB", "preset", "Warmth around 180 Hz"),
+                help_row("--comp 0..1", "preset", "Bus compression amount"),
+                help_row("--highpass HZ", "75", "Remove rumble below HZ"),
+                help_row("--lowpass HZ", "0", "Darken the master (0 = off)"),
+                help_row("--denoise", "off", "FFT denoise before mastering"),
+                help_row("--no-deess / --deess", "preset", "Toggle de-esser"),
+                help_row("--no-normalize", "on", "Disable EBU R128 loudness"),
+                help_row("--ssml", "auto", "Parse SSML instead of bracket markup"),
+                help_row("--raw", "off", "Do not strip Markdown"),
+                help_row("--words", "off", "Word timings (approximate) in JSON"),
+                help_row("--srt [PATH]", "—", "Write SRT subtitles from segment timings"),
+                help_row("--vtt [PATH]", "—", "Write WebVTT subtitles"),
+                help_row("--subtitles PATH", "—", "Either .srt or .vtt, inferred by extension"),
+                help_row("--play", "off", "Play the result (termux-media-player)"),
+                help_row("--wait", "off", "Wait for playback to finish"),
+                help_row("--no-cache", "on", "Bypass the chunk/final cache"),
+                help_row("--cache-dir PATH", "auto", "Override cache location"),
+                help_row("--max-chars N", "320", "Longest chunk sent to the engine"),
+                help_row("--threads N", "config", "Native model threads (1–16); lower on a memory-tight phone"),
+                help_row("--lexicon PATH", "auto", "JSON pronunciation dictionary"),
+                help_row("--instructions TEXT", "—", "Steer cloud voices (e.g. 'warm, close mic')"),
+                help_row("--fade-in SEC", "0", "Fade the final master in"),
+                help_row("--fade-out SEC", "0", "Fade the final master out"),
+                help_row("--dry-run", "off", "Print the plan and timings, write nothing"),
+                help_row("--resume[=ID]", "off", "Resume the last unfinished run (or ID)"),
+                help_row("--state PATH", "auto", "Store the run journal at PATH"),
+                help_row("--fresh", "off", "Start a new run even if one is unfinished"),
+                help_row("--no-state", "off", "Disable the run journal for this call"),
+                help_row("--max-threads N", "CPU count", "Hard ceiling for native threads"),
+                help_row("--memory MB", "auto", "Engine memory budget; low-memory mode below 2 GB"),
+                help_row("--gpu auto|off|on", "auto", "Use an ONNX Runtime GPU provider"),
+                help_row("--gpu-device N", "0", "GPU device id"),
+                help_row("--timeout SEC", "0", "Whole-run deadline"),
+                help_row("--engine-timeout SEC", "engine", "Per-engine-call deadline"),
+                help_row("--nice N", "0", "Lower process priority (0..19)"),
+                help_row("--retries N", "1", "Extra attempts after a transient failure"),
+                help_row("--max-chunks N", "4000", "Refuse plans longer than this"),
+                help_row("--min-free-mb N", "64", "RAM safety floor"),
+                help_row("--min-free-disk-mb N", "200", "Disk safety floor"),
+                help_row("--max-output-mb N", "0", "Refuse outputs larger than this"),
+            ];
+            format!(
+                "{banner}\n\n{title}\n  Synthesize text into one mastered audio file. Text can be arguments, --text,\n  --file, or stdin. Markdown is cleaned automatically; --raw keeps it.\n\n{options}\n{table}\n\n{examples}\n  logic-audio say \"Hello there.\" -o hello.wav\n  logic-audio say \"Hello.[pause 600] And welcome.\" --preset podcast --pitch -1\n  logic-audio say --file notes.md -o notes.mp3 --preset audiobook --srt\n  logic-audio say \"A whisper.\" --preset whisper --volume -2 --room small\n  logic-audio say \"Stream me.\" -o - | ffplay -autoexit -\n  logic-audio say \"Use the cloud.\" --engine elevenlabs --voice 21m00Tcm4TlvDq8ikWAM\n\n{markup}\n  [pause 500]  [rate 0.9]  [pitch -2]  [volume -3]  [voice alice]\n  [preset whisper]  [/rate] resets  [reset] clears all\n  SSML subset: <break time=\"400ms\"/>, <prosody rate=\"90%\" pitch=\"-2st\">,\n  <voice name=\"x\">, <emphasis level=\"strong\">, <say-as>, <sub>, <phoneme>.\n\n{aliases_head}\n  Put them in config.json:\n  \"voices\": {{ \"narrator\": {{ \"model\": \"en_US-lessac-medium\", \"rate\": 0.95 }} }}\n  Then: --voice narrator",
+                banner = banner,
+                title = ui::heading(c, "logic-audio say [text…]"),
+                options = ui::heading(c, "Options"),
+                table = ui::table(c, &["option", "default", "what it does"], &rows, "  "),
+                examples = ui::heading(c, "Examples"),
+                markup = ui::heading(c, "Markup"),
+                aliases_head = ui::heading(c, "Voice aliases"),
+            )
+        }
         "script" => format!(
-            "{banner}\n\n  logic-audio script <file>\n  Render a multi-speaker script or audiobook. Lines can use [voice name],\n  [preset name], chapter headings and pauses. Use --split-chapters for one\n  audio file per chapter, or --m4b for a chaptered audiobook.\n\n  Options\n    -o, --out PATH        Output audio file or chapter directory\n    --cast name=voice     Assign a speaker to a voice (repeatable)\n    --title TITLE         Book title\n    --chapter-dir DIR     Directory for --split-chapters\n    --chapter-pause MS    Pause between chapters (default 1200)\n    --split-chapters      Write one file per chapter\n    --m4b[=PATH]          Write a chaptered .m4b audiobook\n    plus every say option (format, preset, mastering, limits, recovery)."
+            "{banner}\n\n{title}\n  Render a multi-speaker script, audiobook or podcast with one call.\n  Speaker lines use \"name: text\" and voices come from @cast.\n\n{script_format}\n  @title The Long Night\n  @preset audiobook\n  @cast narrator=en_US-lessac-medium\n  @cast alice=espeak:en-gb\n\n  ## Chapter One\n  narrator: It was a cold night in the city.\n  alice: [style whisper] Did you hear that?\n  narrator: [pause 700] Nothing. Just the wind.\n\n  @voice NAME      default voice for uncast speakers\n  @preset NAME     default performance preset\n  @chapter TITLE   start a new chapter\n  @pause MS        insert silence\n  ## TITLE         start a new chapter\n  # text           ignored (single # is not a chapter)\n\n{options}\n  Same audio options as {say}, plus:\n  --split-chapters       Render each chapter to its own file\n  --chapter-dir DIR      Where chapter files go (default: chapters/)\n  --chapter-pause MS     Silence between chapters (default: 1200)\n  --m4b [PATH]           One chaptered audiobook (AAC .m4b/MP4)\n  --cast NAME=VOICE      Add a cast entry (repeatable)\n  --title TITLE          Override the script title\n\n{examples}\n  logic-audio script story.txt -o story.wav --srt\n  logic-audio script story.txt -o book.m4b --m4b\n  logic-audio script story.txt --split-chapters --chapter-dir out/\n  logic-audio script podcast.txt --cast host=en_US-lessac-medium --preset podcast",
+            banner = banner,
+            title = ui::heading(c, "logic-audio script <file>"),
+            script_format = ui::heading(c, "Script format"),
+            options = ui::heading(c, "Options"),
+            say = c.cyan("say"),
+            examples = ui::heading(c, "Examples"),
         ),
         "master" => format!(
-            "{banner}\n\n  logic-audio master <file…>\n  Clean, de-ess, EQ, compress and loudness-normalize an existing recording.\n\n  Options\n    -o, --out PATH        Output file (- for stdout)\n    -f, --format FMT      wav, mp3, ogg, opus, flac\n    --lufs N              Loudness target (default from config, usually -16)\n    --true-peak N         dBTP ceiling (default -1.5)\n    --room SIZE           none, small, medium, large\n    --denoise, --deess    Toggle cleanup stages\n    --trim-silence        Trim leading/trailing silence\n    --concat              Join multiple inputs into one file\n    --gap MS              Silence between concatenated inputs\n    --fade-in/--fade-out MS\n    --highpass/--lowpass HZ\n    --presence/--bass DB  Tonal shaping\n    --comp 0..1           Compression amount"
+            "{banner}\n\n{title}\n  Apply the same studio chain to any recording: cleanup, de-ess, EQ,\n  compression, EBU R128 loudness, limiter, export.\n\n{options}\n  -o, --out PATH         Output (default: <name>.mastered.wav)\n  -f, --format FMT       wav, mp3, ogg, opus, flac\n  --lufs N               Target loudness (default -16)\n  --true-peak N          Ceiling (default -1.5 dBTP)\n  --denoise              FFT denoise\n  --no-deess             Disable de-esser\n  --no-normalize         Skip loudness normalization\n  --room SIZE            Ambience: none, small, medium, large\n  --fade-in SEC          Fade in\n  --fade-out SEC         Fade out\n  --trim-silence         Trim leading/trailing silence\n  --concat               Join several inputs before mastering\n  --gap MS               Silence between concatenated inputs\n  --highpass HZ          Default 75\n  --lowpass HZ           Default off\n  --presence DB          Presence EQ around 3 kHz\n  --bass DB              Warmth around 180 Hz\n  --comp 0..1            Compression amount\n  --sample-rate HZ       Output sample rate\n\n{examples}\n  logic-audio master take.wav -o clean.wav --lufs -16 --denoise\n  logic-audio master a.wav b.wav --concat --gap 400 -o joined.wav",
+            banner = banner,
+            title = ui::heading(c, "logic-audio master <file>"),
+            options = ui::heading(c, "Options"),
+            examples = ui::heading(c, "Examples"),
         ),
         "analyze" => format!(
-            "{banner}\n\n  logic-audio analyze <file…>\n  Measure integrated LUFS, loudness range and true peak with ffmpeg.\n  One file returns that file's object; several return {{ files: [...] }}.\n  Add --json for machine-readable output."
+            "{banner}\n\n{title}\n  Measure the actual file with EBU R128: integrated loudness, loudness range\n  and true peak. Use it to verify a master instead of trusting the request.\n\n  logic-audio analyze voice.wav\n  logic-audio analyze take.mp3 --json",
+            banner = banner,
+            title = ui::heading(c, "logic-audio analyze <file…>"),
         ),
         "voices" => format!(
-            "{banner}\n\n  logic-audio voices\n  List installed Kokoro, Piper and eSpeak voices, or install models.\n\n  Options\n    --install NAME   Install kokoro, kokoro:VOICE, a Piper voice, or a URL\n    --dir PATH       Install directory\n    --force          Re-download existing files\n    --engine NAME    Filter: kokoro, piper, espeak, native, auto\n    --all            List every eSpeak voice\n    --catalog        Show model catalogs and examples\n  Examples\n    logic-audio voices --install kokoro\n    logic-audio voices --install en_US-lessac-medium\n    logic-audio voices --install kokoro:am_michael"
+            "{banner}\n\n{title}\n  List installed Kokoro and Piper models, plus eSpeak fallback voices.\n\n  --install NAME      Download Kokoro (default) or a Piper voice\n  --dir DIR           Install into a specific directory\n  --force             Re-download an existing voice\n  --engine kokoro|piper|espeak\n  --all               List every eSpeak voice\n  --catalog           Show where voices come from\n\n  Install examples:\n  logic-audio voices --install kokoro            # 82M model + am_michael\n  logic-audio voices --install kokoro:af_bella\n  logic-audio voices --install kokoro\n  logic-audio voices --install en_US-lessac-medium\n\n  Models are found in PIPER_VOICE_PATH, ~/voices, ~/.local/share/piper,\n  ./voices and ./piper-voices. Kokoro lives in a kokoro/ subdirectory.",
+            banner = banner,
+            title = ui::heading(c, "logic-audio voices"),
         ),
         "doctor" => format!(
-            "{banner}\n\n  logic-audio doctor [--synth] [--json]\n  Check ffmpeg, ffprobe, the native ONNX runtime, installed voices,\n  playback, cache, config, GPU, memory, disk and saved runs.\n\n    --synth   Render a short test sentence through the best local engine"
+            "{banner}\n\n{title}\n  Checks the runtime, ffmpeg/ffprobe, the native ONNX runner, Kokoro, Piper,\n  eSpeak, playback and cache. Add --synth for a real synthesis test.",
+            banner = banner,
+            title = ui::heading(c, "logic-audio doctor"),
         ),
         "cache" => format!(
-            "{banner}\n\n  logic-audio cache [stats|list|prune|clear|path]\n\n    stats            Cache size, file and chunk counts\n    list             Same as stats\n    prune            Remove oldest files until under the size limit\n    clear            Delete cached chunks and final renders\n    path             Print the cache directory\n\n    --max 200        Prune to 200 MB (bare numbers mean MB)\n    --max-size 512MB Prune to an explicit size\n    --dry-run        Show what would happen"
+            "{banner}\n\n{title}\n  stats (default)   size, file and chunk counts\n  prune             delete oldest entries (--max 512, or --max-size 512MB)\n  clear             remove the whole cache\n  path              print the cache directory",
+            banner = banner,
+            title = ui::heading(c, "logic-audio cache"),
         ),
         "runs" => format!(
-            "{banner}\n\n  logic-audio runs [list|show|last|clean|path]\n\n    list                 Saved run journals (default)\n    show <id|last>       Inspect one run\n    last                 Inspect the newest run\n    clean                Remove old terminal runs\n    path                 Print the runs directory\n\n    --keep N             Keep the newest N completed runs (default 20)\n    --all                Clean every terminal run\n    --failed             Also clean failed runs\n    --status STATUS      Filter by status\n    --command NAME       Filter by command\n    --limit N            Limit list length\n    --dry-run            Show what would be removed"
+            "{banner}\n\n{title}\n  list (default)    saved run journals, newest first\n  show <id|last>    status, steps, artifacts and any error\n  clean             keep the newest 20 done runs (--keep N, --all, --failed)\n  path              print the run journal directory\n\n  A run journal is written atomically after every chunk or chapter, so a\n  crash, OOM kill or Ctrl-C can be resumed:\n    logic-audio say --file book.md -o book.wav --resume\n    logic-audio say --file book.md -o book.wav --resume=<id>\n    logic-audio script story.txt -o book.wav --resume\n    logic-audio master take.wav -o clean.wav --resume\n\n  --resume must repeat the same input and options; use --fresh to start over.\n  Failed and interrupted runs are never deleted by clean unless --failed.",
+            banner = banner,
+            title = ui::heading(c, "logic-audio runs"),
         ),
         "config" => format!(
-            "{banner}\n\n  logic-audio config [show|path|init]\n\n    show   Print the merged configuration with secrets redacted (default)\n    path   Show the user config, local configs and cache paths\n    init   Write a default user config (--force to overwrite)"
+            "{banner}\n\n{title}\n  show              resolved configuration (secrets redacted)\n  path              global config, local config, cache\n  init [--force]    write the default config file\n\n  Config is merged from:\n    ~/.config/logic-audio/config.json\n    ./logic-audio.json (or ./.logic-audio.json)\n    LOGIC_AUDIO_* environment variables",
+            banner = banner,
+            title = ui::heading(c, "logic-audio config"),
         ),
-        "capabilities" => format!(
-            "{banner}\n\n  logic-audio capabilities [--json]\n  Machine-readable feature list: commands, engines, presets, formats,\n  recovery, limits, errors, exit codes, docs, markup, env and examples."
-        ),
-        "version" => format!("{banner}\n\n  logic-audio {VERSION}"),
-        "help" => format!("{banner}\n\n  logic-audio help [command]\n  Show the overview or detailed help for one command."),
         _ => return None,
     })
 }
