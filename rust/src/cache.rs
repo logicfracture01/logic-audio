@@ -175,7 +175,7 @@ impl Cache {
     }
 
     /// Prune oldest cache files until total bytes <= max.
-    pub fn prune(&self, max_bytes: u64) -> (usize, u64) {
+    pub fn prune(&self, max_bytes: u64) -> (u64, u64, usize) {
         let mut entries: Vec<(std::time::SystemTime, PathBuf, u64)> = Vec::new();
         for d in [&self.chunk_dir, &self.final_dir, &self.meta_dir, &self.tmp_dir] {
             walk_entries(d, &mut |p| {
@@ -197,7 +197,7 @@ impl Cache {
                 remaining = remaining.saturating_sub(size);
             }
         }
-        (removed, remaining)
+        (total, remaining, removed)
     }
 
     pub fn owns(&self, file: &Path) -> bool {

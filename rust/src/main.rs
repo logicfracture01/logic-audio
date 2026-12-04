@@ -77,9 +77,34 @@ enum OptVal {
     Multi(Vec<String>),
 }
 
+/// Insertion-ordered option map. Node keeps `opts` in the order flags were
+/// parsed, and that order is part of the run fingerprint, so a resume from
+/// either runtime must hash the same option object.
+#[derive(Default, Clone, Debug)]
+struct OptMap(Vec<(String, OptVal)>);
+
+impl OptMap {
+    fn get(&self, key: &str) -> Option<&OptVal> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+    fn get_mut(&mut self, key: &str) -> Option<&mut OptVal> {
+        self.0.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+    fn insert(&mut self, key: String, value: OptVal) -> Option<OptVal> {
+        if let Some(slot) = self.0.iter_mut().find(|(k, _)| *k == key) {
+            return Some(std::mem::replace(&mut slot.1, value));
+        }
+        self.0.push((key, value));
+        None
+    }
+    fn iter(&self) -> impl Iterator<Item = &(String, OptVal)> {
+        self.0.iter()
+    }
+}
+
 #[derive(Default, Clone, Debug)]
 struct Opts {
-    map: HashMap<String, OptVal>,
+    map: OptMap,
 }
 
 impl Opts {
@@ -110,7 +135,7 @@ impl Opts {
     }
     fn strings(&self) -> HashMap<String, String> {
         let mut out = HashMap::new();
-        for (k, v) in &self.map {
+        for (k, v) in self.map.iter() {
             if let OptVal::Str(s) = v {
                 out.insert(k.clone(), s.clone());
             }
@@ -365,7 +390,7 @@ fn stable_options(opts: &Opts) -> Value {
         "max-output-mb", "max-threads", "threads",
     ];
     let mut out = json::o(vec![]);
-    for (key, value) in &opts.map {
+    for (key, value) in opts.map.iter() {
         if skip.contains(&key.as_str()) {
             continue;
         }
@@ -2025,16 +2050,16 @@ fn cmd_cache(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
                 ("dir", json::s(cache.root.to_string_lossy().to_string())),
             ]));
         }
-        let (removed, remaining) = cache.prune(max as u64);
+        let (used, remaining, removed) = cache.prune(max as u64);
         if !out.json {
             human(out, &format!("  ✓ removed {removed} files · {} remaining (limit {})", bytes(remaining as f64), bytes(max)));
         }
         return Ok(json::o(vec![
+            ("used", json::n(used as f64)),
+            ("remaining", json::n(remaining as f64)),
             ("removed", json::n(removed as f64)),
-            ("bytes", json::n(remaining as f64)),
             ("human", json::s(bytes(remaining as f64))),
             ("limit", json::n(max)),
-            ("dir", json::s(cache.root.to_string_lossy().to_string())),
         ]));
     }
     if action != "stats" && action != "list" {
