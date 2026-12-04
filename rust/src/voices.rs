@@ -40,6 +40,21 @@ pub struct Voice {
 
 impl Voice {
     pub fn to_value(&self) -> Value {
+        // The Node discovery code builds one object literal per engine; keep the
+        // same key order for byte-identical `voices --json` output.
+        if self.engine == "espeak" {
+            return json::o(vec![
+                ("engine", json::s(&self.engine)),
+                ("name", json::s(&self.name)),
+                ("language", json::s(&self.language)),
+                ("gender", json::s(&self.gender)),
+                ("age", json::s(&self.age)),
+                ("label", json::s(&self.label)),
+                ("file", json::s(&self.file)),
+                ("quality", json::s(&self.quality)),
+                ("sampleRate", json::n(self.sample_rate)),
+            ]);
+        }
         let mut obj = json::o(vec![
             ("engine", json::s(&self.engine)),
             ("name", json::s(&self.name)),

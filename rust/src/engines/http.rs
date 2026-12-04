@@ -249,11 +249,8 @@ fn post_json(url: &str, body: &Value, headers: &[(String, String)], timeout_ms: 
                 continue;
             }
             safe_unlink(&tmp);
-            return fail(
-                "E_NETWORK",
-                format!("cannot reach {url}"),
-                last_error,
-            );
+            // Node reports the host (with port), not the full request URL.
+            return fail("E_NETWORK", format!("cannot reach {}", url_host(url)), last_error);
         }
         if (200..300).contains(&status) {
             let data = fs::read(&tmp).unwrap_or_default();
@@ -270,7 +267,7 @@ fn post_json(url: &str, body: &Value, headers: &[(String, String)], timeout_ms: 
         safe_unlink(&tmp);
         return fail(
             "E_NETWORK",
-            format!("TTS provider error ({status})"),
+            format!("TTS provider error ({status} {})", http_status_text(status)),
             if detail.is_empty() {
                 "check the provider settings and API key".into()
             } else {
@@ -288,6 +285,38 @@ fn post_json(url: &str, body: &Value, headers: &[(String, String)], timeout_ms: 
             last_error
         },
     )
+}
+
+fn url_host(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    rest.split(['/', '?', '#']).next().unwrap_or(rest).to_string()
+}
+
+/// curl only reports the numeric status; Node gets the canonical reason phrase
+/// from its HTTP client. Map the common ones so error messages stay identical.
+fn http_status_text(status: i64) -> &'static str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        422 => "Unprocessable Content",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Unknown",
+    }
 }
 
 fn error_detail(text: &str) -> String {

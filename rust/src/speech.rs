@@ -944,6 +944,16 @@ pub struct SpeechResult {
     pub buffer: Option<Vec<u8>>,
 }
 
+/// Cloud voices have no display name in Node (`name: null`); JSON consumers
+/// see null rather than an empty string.
+fn voice_name_val(name: &str) -> Value {
+    if name.is_empty() {
+        Value::Null
+    } else {
+        json::s(name)
+    }
+}
+
 fn round3(n: f64) -> f64 {
     round_to(n, 3)
 }
@@ -1361,7 +1371,7 @@ pub fn synthesize_speech(
                 segments.push(json::o(vec![
                     ("id", json::n(*id as f64)),
                     ("text", json::s(text)),
-                    ("voice", json::s(&group.voice.name)),
+                    ("voice", voice_name_val(&group.voice.name)),
                     ("engine", json::s(&group.engine)),
                     ("rate", json::n(round3(group.rate))),
                     ("pitch", json::n(round3(group.pitch))),
@@ -1377,7 +1387,7 @@ pub fn synthesize_speech(
                     let g = &groups[*index];
                     json::o(vec![
                         ("text", json::s(&g.text)),
-                        ("voice", json::s(&g.voice.name)),
+                        ("voice", voice_name_val(&g.voice.name)),
                         ("engine", json::s(&g.engine)),
                     ])
                 }
@@ -1800,7 +1810,7 @@ pub fn synthesize_speech(
                         ("start", json::n(round3(start))),
                         ("end", json::n(round3(end))),
                         ("duration", json::n(round3(end - start))),
-                        ("voice", json::s(&p.voice.name)),
+                        ("voice", voice_name_val(&p.voice.name)),
                         ("engine", json::s(&p.engine)),
                         ("rate", json::n(round3(p.rate))),
                         ("pitch", json::n(round3(p.pitch))),
