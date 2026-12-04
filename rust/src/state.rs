@@ -144,11 +144,18 @@ pub fn summarize(data: &Value) -> Value {
                 .count()
         })
         .unwrap_or(0);
-    let output = data
-        .get("input")
-        .and_then(|v| v.get("output"))
-        .cloned()
-        .unwrap_or(Value::Null);
+    let output = match data.get("input").and_then(|v| v.get("output")) {
+        Some(Value::Str(s)) if s.is_empty() => Value::Null,
+        Some(Value::Null) | None => Value::Null,
+        Some(v) => v.clone(),
+    };
+    // Node uses `|| null`, so empty strings become null.
+    let present = |key: &str| match data.get(key) {
+        Some(Value::Str(s)) if s.is_empty() => Value::Null,
+        Some(Value::Bool(false)) => Value::Null,
+        Some(Value::Null) | None => Value::Null,
+        Some(v) => v.clone(),
+    };
     json::o(vec![
         ("id", data.get("id").cloned().unwrap_or(Value::Null)),
         ("command", data.get("command").cloned().unwrap_or(Value::Null)),
@@ -158,12 +165,12 @@ pub fn summarize(data: &Value) -> Value {
         ("pid", data.get("pid").cloned().unwrap_or(Value::Null)),
         ("host", data.get("host").cloned().unwrap_or(Value::Null)),
         ("output", output),
-        ("progress", data.get("progress").cloned().unwrap_or(Value::Null)),
+        ("progress", present("progress")),
         ("steps", json::n(steps_len as f64)),
         ("doneSteps", json::n(done as f64)),
         ("resumeCount", data.get("resumeCount").cloned().unwrap_or(json::n(0))),
         ("recoveries", data.get("recoveries").cloned().unwrap_or(json::n(0))),
-        ("error", data.get("error").cloned().unwrap_or(Value::Null)),
+        ("error", present("error")),
         ("dir", data.get("dir").cloned().unwrap_or(Value::Null)),
     ])
 }

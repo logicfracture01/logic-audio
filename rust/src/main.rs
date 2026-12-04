@@ -1903,11 +1903,11 @@ fn cmd_doctor(args: &[String], out: &Out) -> Result<Value> {
 
     add!("rust", true, format!("logic-audio {VERSION}"), "");
     match has_ffmpeg() {
-        Some(path) => add!("ffmpeg", true, path, ""),
+        Some(detail) => add!("ffmpeg", true, detail, "pkg install ffmpeg"),
         None => add!("ffmpeg", false, "not found", "pkg install ffmpeg"),
     }
     match has_ffprobe() {
-        Some(path) => add!("ffprobe", true, path, ""),
+        Some(detail) => add!("ffprobe", true, detail, "pkg install ffmpeg"),
         None => add!("ffprobe", false, "not found", "pkg install ffmpeg"),
     }
     let piper_voices = voices::discover_piper(&cfg);
