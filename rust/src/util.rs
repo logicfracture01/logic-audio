@@ -80,6 +80,22 @@ pub fn io_err(context: &str, err: std::io::Error) -> LogicError {
     LogicError::new("E_IO", format!("{context}: {err}"), "")
 }
 
+/// Reproduce the hint text Node's `fs` errors expose (`err.message`).
+pub fn fs_error_hint(err: &std::io::Error, path: &str) -> String {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => {
+            format!("ENOENT: no such file or directory, open '{path}'")
+        }
+        std::io::ErrorKind::PermissionDenied => {
+            format!("EACCES: permission denied, open '{path}'")
+        }
+        std::io::ErrorKind::IsADirectory => {
+            "EISDIR: illegal operation on a directory, read".to_string()
+        }
+        _ => err.to_string(),
+    }
+}
+
 pub fn clamp(n: f64, min: f64, max: f64) -> f64 {
     n.max(min).min(max)
 }

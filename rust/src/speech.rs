@@ -958,6 +958,10 @@ fn round3(n: f64) -> f64 {
     round_to(n, 3)
 }
 
+fn round2(n: f64) -> f64 {
+    round_to(n, 2)
+}
+
 fn round1(n: f64) -> f64 {
     round_to(n, 1)
 }
@@ -1397,7 +1401,7 @@ pub fn synthesize_speech(
             ("dryRun", json::b(true)),
             ("output", json::s(if to_stdout { "-" } else { &out_path })),
             ("format", json::s(&format)),
-            ("duration", json::n(round3(seconds))),
+            ("duration", json::n(round2(seconds))),
             ("engine", json::s(&resolution.engine)),
             ("voice", json::s(&resolution.voice.name)),
             ("preset", json::s(&preset_name)),

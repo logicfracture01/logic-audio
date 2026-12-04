@@ -648,7 +648,6 @@ fn common_audio_opts(opts: &Opts, config: &Value) -> Result<SpeechOptions> {
         out: None,
         ..SpeechOptions::default()
     };
-    o.lexicon = load_lexicon_for(opts, config)?;
     Ok(o)
 }
 
@@ -685,12 +684,13 @@ fn collect_text(opts: &Opts, positional: &[String]) -> Result<String> {
         if file == "-" {
             return read_stdin();
         }
-        let path = PathBuf::from(expand_home(file));
+        let path = std::path::absolute(PathBuf::from(expand_home(file)))
+            .unwrap_or_else(|_| PathBuf::from(expand_home(file)));
         return fs::read_to_string(&path).map_err(|e| {
             util::fail::<String>(
                 "E_NOT_FOUND",
                 format!("cannot read text file: {}", path.display()),
-                e.to_string(),
+                util::fs_error_hint(&e, &path.display().to_string()),
             )
             .unwrap_err()
         });
@@ -863,7 +863,6 @@ fn cmd_say(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
     audio_opts.json = out.json;
     audio_opts.limits = Some(rt.limits.clone());
     audio_opts.deadline = Some(rt.deadline.clone());
-    audio_opts.lexicon = load_lexicon_for(&opts, &rt.config)?;
     let run = if dry_run {
         None
     } else {
@@ -885,6 +884,10 @@ fn cmd_say(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
     };
 
     let mut run = run;
+    audio_opts.lexicon = match load_lexicon_for(&opts, &rt.config) {
+        Ok(lexicon) => lexicon,
+        Err(err) => return Err(fail_run(run, "say", err)),
+    };
     let result = match synthesize_speech(
         Some(&text),
         None,
@@ -948,12 +951,13 @@ fn cmd_script(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
     let source = if source_path == "-" {
         read_stdin()?
     } else {
-        let file = PathBuf::from(expand_home(&source_path));
+        let file = std::path::absolute(PathBuf::from(expand_home(&source_path)))
+            .unwrap_or_else(|_| PathBuf::from(expand_home(&source_path)));
         fs::read_to_string(&file).map_err(|e| {
             util::fail::<String>(
                 "E_NOT_FOUND",
                 format!("cannot read script: {}", file.display()),
-                e.to_string(),
+                util::fs_error_hint(&e, &file.display().to_string()),
             )
             .unwrap_err()
         })?
@@ -962,6 +966,28 @@ fn cmd_script(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
         return util::fail("E_NO_TEXT", "the script is empty", "");
     }
     let rt = prepare_runtime(&opts, &cfg)?;
+    let run = if dry_run {
+        None
+    } else {
+        begin_run(
+            "script",
+            &opts,
+            &cfg,
+            json::o(vec![
+                ("source", json::s(if source_path == "-" { "stdin".into() } else { PathBuf::from(expand_home(&source_path)).to_string_lossy().to_string() })),
+                ("chars", json::n(source.chars().count() as f64)),
+                ("title", opts.str("title").map(|v| json::s(v)).unwrap_or(Value::Null)),
+            ]),
+            stable_options(&opts),
+            Some(json::o(vec![
+                ("source", json::s(util::sha256(source.as_bytes()))),
+                ("cwd", json::s(util::cwd().to_string_lossy().to_string())),
+            ])),
+        )?
+    };
+    let mut run = run;
+
+    let body = (|| -> Result<Value> {
     let mut audio_opts = common_audio_opts(&opts, &rt.config)?;
     audio_opts.limits = Some(rt.limits.clone());
     audio_opts.deadline = Some(rt.deadline.clone());
@@ -999,27 +1025,6 @@ fn cmd_script(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
         );
     }
 
-    let run = if dry_run {
-        None
-    } else {
-        begin_run(
-            "script",
-            &opts,
-            &cfg,
-            json::o(vec![
-                ("source", json::s(if source_path == "-" { "stdin".into() } else { PathBuf::from(expand_home(&source_path)).to_string_lossy().to_string() })),
-                ("chars", json::n(source.chars().count() as f64)),
-                ("title", opts.str("title").map(|v| json::s(v)).unwrap_or(Value::Null)),
-            ]),
-            stable_options(&opts),
-            Some(json::o(vec![
-                ("source", json::s(util::sha256(source.as_bytes()))),
-                ("cwd", json::s(util::cwd().to_string_lossy().to_string())),
-            ])),
-        )?
-    };
-
-    let mut run = run;
     if opts.get("m4b").is_some() {
         let requested = match opts.get("m4b") {
             Some(OptVal::Str(s)) => s.clone(),
@@ -1163,6 +1168,11 @@ fn cmd_script(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
     run_note(out, run.as_ref());
     finish_run(run.as_mut(), &data);
     Ok(data)
+    })();
+    match body {
+        Ok(result) => Ok(result),
+        Err(err) => Err(fail_run(run.take(), "script", err)),
+    }
 }
 
 fn render_m4b(
@@ -2154,8 +2164,13 @@ fn cmd_runs(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
         let Some(dir) = find_run(&reference, opts.str("command")) else {
             return util::fail("E_STATE", format!("run \"{reference}\" was not found"), "list them with: logic-audio runs");
         };
-        let text = fs::read_to_string(dir.join("state.json")).map_err(|e| {
-            LogicError::new("E_STATE", format!("cannot read run state at {}", dir.display()), e.to_string())
+        let state_path = dir.join("state.json");
+        let text = fs::read_to_string(&state_path).map_err(|e| {
+            LogicError::new(
+                "E_STATE",
+                format!("cannot read run state at {}", dir.display()),
+                util::fs_error_hint(&e, &state_path.display().to_string()),
+            )
         })?;
         let mut data = json::parse(&text).map_err(|e| LogicError::new("E_STATE", format!("cannot read run state at {}", dir.display()), e))?;
         data.set("dir", json::s(dir.to_string_lossy().to_string()));
