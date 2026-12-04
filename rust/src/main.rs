@@ -1376,8 +1376,9 @@ fn cmd_master(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "audio".into());
-            let parent = inputs[0].parent().map(|p| p.to_path_buf()).unwrap_or_else(|| util::cwd());
-            parent.join(format!("{base}.mastered.{ext}")).to_string_lossy().to_string()
+            // Node resolves the default `<name>.mastered.<ext>` against the
+            // current directory, not against the input file's directory.
+            util::cwd().join(format!("{base}.mastered.{ext}")).to_string_lossy().to_string()
         }
     };
 

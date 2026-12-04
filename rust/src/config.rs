@@ -172,8 +172,12 @@ pub fn deep_merge(base: Value, extra: &Value) -> Value {
     if let Value::Obj(extra_map) = extra {
         for (k, v) in extra_map {
             if v.is_object() && out.get(k).map(|x| x.is_object()).unwrap_or(false) {
-                let prev = out.remove(k).unwrap_or(Value::Null);
-                out.insert(k.clone(), deep_merge(prev, v));
+                // Replace in place: Node's deep merge keeps the base key order,
+                // and config output order must stay stable for parity.
+                if let Some(slot) = out.get_mut(k) {
+                    let prev = std::mem::replace(slot, Value::Null);
+                    *slot = deep_merge(prev, v);
+                }
             } else {
                 out.insert(k.clone(), v.clone());
             }
