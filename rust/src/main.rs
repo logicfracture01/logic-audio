@@ -1339,6 +1339,30 @@ fn build_ffmetadata(title: &str, chapters: &[Value]) -> String {
 
 // ─────────────────────────── master / analyze ───────────────────────────
 
+fn master_numbers(opts: &Opts, cfg: &Value) -> Result<(f64, f64, f64, f64, String)> {
+    let lufs = match opts.str("lufs") {
+        Some(v) => check_range(util::parse_number(v, "lufs")?, -40.0, -5.0, "lufs")?,
+        None => cfg.get("lufs").and_then(|v| v.as_f64()).unwrap_or(-16.0),
+    };
+    let true_peak = match opts.str("true-peak") {
+        Some(v) => check_range(util::parse_number(v, "true peak")?, -20.0, 0.0, "true peak")?,
+        None => cfg.get("truePeak").and_then(|v| v.as_f64()).unwrap_or(-1.5),
+    };
+    let sample_rate = match opts.str("sample-rate") {
+        Some(v) => util::parse_number(v, "sample rate")?,
+        None => cfg.get("sampleRate").and_then(|v| v.as_f64()).filter(|v| *v > 0.0).unwrap_or(44100.0),
+    };
+    let gap_ms = match opts.str("gap") {
+        Some(v) => util::parse_pause(v, "gap")?,
+        None => 0.0,
+    };
+    let room = opts
+        .str("room")
+        .map(|s| s.to_lowercase())
+        .unwrap_or_else(|| get_str(cfg, "room").unwrap_or("none").to_string());
+    Ok((lufs, true_peak, sample_rate, gap_ms, room))
+}
+
 fn cmd_master(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
     let mut spec = Spec::new();
     add_run(&mut spec);
@@ -1373,7 +1397,13 @@ fn cmd_master(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
     if format_info(&format).is_none() {
         return util::fail("E_USAGE", format!("unsupported format \"{format}\""), "");
     }
-    let inputs: Vec<PathBuf> = positional.iter().map(|p| PathBuf::from(expand_home(p))).collect();
+    let inputs: Vec<PathBuf> = positional
+        .iter()
+        .map(|p| {
+            let path = PathBuf::from(expand_home(p));
+            std::path::absolute(&path).unwrap_or(path)
+        })
+        .collect();
     for file in &inputs {
         if !file.exists() {
             return util::fail("E_NOT_FOUND", format!("audio file not found: {}", file.display()), "");
@@ -1398,25 +1428,8 @@ fn cmd_master(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
         }
     };
 
-    let lufs = match opts.str("lufs") {
-        Some(v) => check_range(util::parse_number(v, "lufs")?, -40.0, -5.0, "lufs")?,
-        None => cfg.get("lufs").and_then(|v| v.as_f64()).unwrap_or(-16.0),
-    };
-    let true_peak = match opts.str("true-peak") {
-        Some(v) => check_range(util::parse_number(v, "true peak")?, -20.0, 0.0, "true peak")?,
-        None => cfg.get("truePeak").and_then(|v| v.as_f64()).unwrap_or(-1.5),
-    };
-    let sample_rate = match opts.str("sample-rate") {
-        Some(v) => util::parse_number(v, "sample rate")?,
-        None => cfg.get("sampleRate").and_then(|v| v.as_f64()).filter(|v| *v > 0.0).unwrap_or(44100.0),
-    };
-    let gap_ms = match opts.str("gap") {
-        Some(v) => util::parse_pause(v, "gap")?,
-        None => 0.0,
-    };
-    let room = opts.str("room").map(|s| s.to_lowercase()).unwrap_or_else(|| get_str(&cfg, "room").unwrap_or("none").to_string());
-
     if dry_run {
+        let (lufs, true_peak, sample_rate, gap_ms, room) = master_numbers(&opts, &cfg)?;
         if !out.json {
             human(out, &format!("  dry run no audio written"));
             human(out, &format!("  output  {target_out}\n  format  {format}\n  inputs  {}\n  lufs    {lufs}\n  room    {room}", inputs.len()));
@@ -1476,6 +1489,11 @@ fn cmd_master(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
             }
         }
     }
+
+    let (lufs, true_peak, sample_rate, gap_ms, room) = match master_numbers(&opts, &cfg) {
+        Ok(values) => values,
+        Err(err) => return Err(fail_run(run, "master", err)),
+    };
 
     let work = match run.as_ref() {
         Some(r) => r.work_dir.join("master"),
@@ -1637,7 +1655,8 @@ fn cmd_analyze(args: &[String], out: &Out) -> Result<Value> {
     }
     let mut files: Vec<Value> = Vec::new();
     for p in &positional {
-        let file = PathBuf::from(expand_home(p));
+        let expanded = PathBuf::from(expand_home(p));
+        let file = std::path::absolute(&expanded).unwrap_or(expanded);
         if !file.exists() {
             return util::fail("E_NOT_FOUND", format!("audio file not found: {}", file.display()), "");
         }

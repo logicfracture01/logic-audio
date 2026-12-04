@@ -973,9 +973,19 @@ fn download_attempt(
     let headers = String::from_utf8_lossy(&out.stdout);
     let mut total: Option<u64> = None;
     let mut etag: Option<String> = None;
+    let mut status: Option<(u32, String)> = None;
     for line in headers.lines() {
         let low = line.to_lowercase();
-        if low.starts_with("content-length:") {
+        if low.starts_with("http/") {
+            // Track the final response after redirects: "HTTP/2 404" or
+            // "HTTP/1.1 404 Not Found".
+            let mut parts = line.splitn(3, ' ');
+            let _version = parts.next();
+            if let Some(code) = parts.next().and_then(|v| v.parse::<u32>().ok()) {
+                let reason = parts.next().unwrap_or("").trim().to_string();
+                status = Some((code, reason));
+            }
+        } else if low.starts_with("content-length:") {
             total = line.split(':').nth(1).and_then(|v| v.trim().parse().ok());
         } else if low.starts_with("etag:") || low.starts_with("x-linked-etag:") {
             let v = line.split(':').skip(1).collect::<Vec<_>>().join(":");
@@ -983,6 +993,19 @@ fn download_attempt(
             if v.len() == 64 && v.chars().all(|c| c.is_ascii_hexdigit()) {
                 etag = Some(v);
             }
+        }
+    }
+    if let Some((code, reason)) = &status {
+        if *code >= 400 {
+            return fail(
+                "E_NETWORK",
+                format!("download failed ({} {}): {url}", code, reason),
+                if *code == 404 {
+                    "check the voice id with: logic-audio voices --catalog".to_string()
+                } else {
+                    String::new()
+                },
+            );
         }
     }
     if let Some(t) = total {
