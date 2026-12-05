@@ -136,7 +136,7 @@ Three constraints need explicit decisions:
 | 62 | OpenAI-compatible HTTP API | NEW | `POST /v1/audio/speech`. |
 | 63 | Raw stdout PCM | PARTIAL | Encoded `-o -`; no f32le/s16le. |
 | 64 | Chunked WebSocket/SSE streaming | NEW | Sentence-level frames. |
-| 65 | NDJSON progress events | NEW | `--progress-json`. |
+| 65 | NDJSON progress events | DONE | `--progress-json` on say/script/bench: start/chunk/done/error on stderr. |
 | 66 | Batch storyboard manifest | NEW | Keep session loaded. |
 | 67 | Idempotent output mode | NEW | WAV INFO hash; cache exists. |
 | 68 | Webhook completion callback | NEW | Local POST of stats. |

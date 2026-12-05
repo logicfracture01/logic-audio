@@ -205,7 +205,7 @@ fn output_spec() -> Spec {
     }
     for key in [
         "ssml", "raw", "words", "play", "wait", "cache", "normalize", "denoise", "deess",
-        "keep-work", "qa",
+        "keep-work", "qa", "progress-json",
     ] {
         s.insert(key, def(OptType::Bool));
     }
@@ -639,6 +639,7 @@ fn common_audio_opts(opts: &Opts, config: &Value) -> Result<SpeechOptions> {
         play: opts.bool("play"),
         wait: opts.bool("wait"),
         keep_work: opts.bool("keep-work"),
+        progress_json: opts.bool("progress-json"),
         fade_in: match opts.str("fade-in") {
             Some(v) => util::parse_number(v, "fade in")?.max(0.0),
             None => 0.0,
@@ -3081,6 +3082,7 @@ fn help_topic(c: Colors, topic: &str) -> Option<String> {
                 help_row("--raw", "off", "Do not strip Markdown"),
                 help_row("--words", "off", "Word timings (approximate) in JSON"),
                 help_row("--qa", "off", "Fail the render if the PCM audit finds clipping, silence, NaN or bad DC"),
+                help_row("--progress-json", "off", "Emit NDJSON progress events on stderr"),
                 help_row("--srt [PATH]", "—", "Write SRT subtitles from segment timings"),
                 help_row("--vtt [PATH]", "—", "Write WebVTT subtitles"),
                 help_row("--subtitles PATH", "—", "Either .srt or .vtt, inferred by extension"),

@@ -62,6 +62,9 @@ logic-audio inspect voice.wav --json
 # Fail a render that trips the QA gate (exit code 12, E_QA)
 logic-audio say --file book.txt -o book.wav --qa
 
+# NDJSON progress on stderr (stdout stays clean)
+logic-audio say --file book.txt -o book.wav --progress-json
+
 # Shell completion
 logic-audio completions bash > ~/.local/share/bash-completion/completions/logic-audio
 ```
@@ -71,7 +74,9 @@ earlier render cannot shorten the sample, and renders to a temporary directory
 that is removed unless `--keep-work` is given. `inspect` streams decoded f32
 samples and never loads a whole file into memory. `--qa` runs the same audit on
 say/script/master output and fails on clipping, near-total silence, NaN/Inf or
-excessive DC offset.
+excessive DC offset. `--progress-json` writes one compact JSON object per line
+to stderr (`start`, `chunk`, `done`, `error`), so agents can follow a long
+render while stdout keeps only the final result.
 
 The same environment variables apply:
 

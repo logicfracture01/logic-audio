@@ -22,6 +22,7 @@ use crate::util::{
 use crate::voices::{resolve_voice, Voice};
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const INTERNAL_RATE: f64 = 44100.0;
@@ -30,6 +31,31 @@ const CLOUD_ENGINES: &[&str] = &["openai", "elevenlabs", "http"];
 
 fn is_cloud(engine: &str) -> bool {
     CLOUD_ENGINES.contains(&engine)
+}
+
+/// NDJSON progress on stderr. One compact JSON object per line, so stdout
+/// stays clean for `-o -` and for the final JSON envelope.
+fn progress_event(opts: &Options, event: Value) {
+    if !opts.progress_json {
+        return;
+    }
+    let mut stderr = std::io::stderr();
+    let _ = writeln!(stderr, "{}", event.compact());
+    let _ = stderr.flush();
+}
+
+fn progress_done(opts: &Options, data: &Value, cached: bool) {
+    progress_event(
+        opts,
+        json::o(vec![
+            ("event", json::s("done")),
+            ("output", data.get("output").cloned().unwrap_or(Value::Null)),
+            ("duration", data.get("duration").cloned().unwrap_or(json::n(0))),
+            ("bytes", data.get("bytes").cloned().unwrap_or(json::n(0))),
+            ("chunks", data.get("chunkCount").cloned().unwrap_or(json::n(0))),
+            ("cached", json::b(cached)),
+        ]),
+    );
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +122,7 @@ pub struct Options {
     pub work_dir: Option<PathBuf>,
     pub dry_run: bool,
     pub json: bool,
+    pub progress_json: bool,
     pub limits: Option<Limits>,
     pub deadline: Option<Deadline>,
     pub lexicon: Value,
@@ -145,6 +172,7 @@ impl Default for Options {
             work_dir: None,
             dry_run: false,
             json: false,
+            progress_json: false,
             limits: None,
             deadline: None,
             lexicon: json::o(vec![]),
@@ -1423,6 +1451,19 @@ pub fn synthesize_speech(
         return fail("E_USAGE", "cannot combine --json with -o -", "");
     }
 
+    progress_event(
+        opts,
+        json::o(vec![
+            ("event", json::s("start")),
+            ("output", json::s(if to_stdout { "-" } else { &out_path })),
+            ("format", json::s(&format)),
+            ("chunks", json::n(groups.len() as f64)),
+            ("engine", json::s(&resolution.engine)),
+            ("voice", json::s(&resolution.voice.name)),
+            ("preset", json::s(&preset_name)),
+        ]),
+    );
+
     let mut final_parts: Vec<String> = vec!["final-v4".into()];
     final_parts.push(groups.iter().map(|g| g.key.clone()).collect::<Vec<_>>().join(","));
     final_parts.push(master_opts_json(&master_opts));
@@ -1487,6 +1528,7 @@ pub fn synthesize_speech(
                 safe_rm(&work_dir);
             }
             result.data.set("cached", json::b(true));
+            progress_done(opts, &result.data, true);
             return Ok(result);
         }
     }
@@ -1777,6 +1819,19 @@ pub fn synthesize_speech(
                             ("resumed", json::n(resumed_chunks as f64)),
                         ]);
                     }
+                    progress_event(
+                        opts,
+                        json::o(vec![
+                            ("event", json::s("chunk")),
+                            ("done", json::n(speech_seen as f64)),
+                            ("total", json::n(total_speech as f64)),
+                            ("cached", json::n(cached_chunks as f64)),
+                            ("resumed", json::n(resumed_chunks as f64)),
+                            ("chars", json::n(prep.chars as f64)),
+                            ("engine", json::s(&prep.engine)),
+                            ("voice", json::s(&prep.voice.name)),
+                        ]),
+                    );
                     if fail_after > 0 && speech_seen >= fail_after {
                         return fail(
                             "E_ENGINE",
@@ -1934,6 +1989,7 @@ pub fn synthesize_speech(
                 if opts.play && !to_stdout {
                     play_file(Path::new(&out_path), config, opts.wait)?;
                 }
+                progress_done(opts, &result.data, true);
                 return Ok(result);
             }
         }
@@ -2144,12 +2200,23 @@ pub fn synthesize_speech(
         if opts.play && !to_stdout {
             play_file(Path::new(&out_path), config, opts.wait)?;
         }
+        progress_done(opts, &base, false);
         Ok(SpeechResult {
             data: base,
             buffer,
         })
     })();
 
+    if let Err(err) = &outcome {
+        progress_event(
+            opts,
+            json::o(vec![
+                ("event", json::s("error")),
+                ("code", json::s(&err.code)),
+                ("message", json::s(&err.message)),
+            ]),
+        );
+    }
     if outcome.is_err() && cleanup {
         safe_rm(&work_dir);
     }
