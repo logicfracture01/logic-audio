@@ -141,7 +141,7 @@ Three constraints need explicit decisions:
 | 67 | Idempotent output mode | NEW | WAV INFO hash; cache exists. |
 | 68 | Webhook completion callback | NEW | Local POST of stats. |
 | 69 | Agent-friendly error codes | DONE | Stable JSON envelope + hints. |
-| 70 | Shell completions | NEW | bash/zsh/fish/powershell. |
+| 70 | Shell completions | DONE | `completions bash|zsh|fish|powershell` (static flags, no dynamic voice lookup yet). |
 
 ### 8. Timings, subtitles, logic-motion
 
@@ -180,9 +180,9 @@ Three constraints need explicit decisions:
 | 91 | crates.io split | RELEASE | core lib + CLI crate. |
 | 92 | Prebuilt ARM64 releases | RELEASE | GitHub Actions cross-compile. |
 | 93 | Interactive model puller | PARTIAL | `voices --install`, checksum issue. |
-| 94 | Silence/clipping/NaN QA gate | NEW | Needs PCM analysis. |
-| 95 | Hardware `bench` command | NEW | RTF, peak RSS, DSP overhead. |
-| 96 | `inspect` loudness audit | NEW | LUFS, crest, sibilance. |
+| 94 | Silence/clipping/NaN QA gate | DONE | `inspect` PCM audit + `--qa` on say/script/master; exit code 12 (`E_QA`). |
+| 95 | Hardware `bench` command | DONE | Real render, RTF, peak RSS, chunks, projected 1-hour time. |
+| 96 | `inspect` loudness audit | DONE | Streamed PCM audit: LUFS/LRA/true peak, peak/RMS, crest, noise floor, sibilance, DC, clipping, NaN. |
 | 97 | Spectrogram diff CI | NEW | Golden spectral tests. |
 | 98 | Voice audition TUI | NEW | Preview blends live. |
 | 99 | Offline `doctor` | DONE | Already checks RAM/CPU/ORT/voices. |
@@ -192,7 +192,7 @@ Three constraints need explicit decisions:
 
 ### Phase 0 — instrumentation and guardrails (first)
 
-Items: 95, 96, 94, 9, 65, 70.
+Items: 95, 96, 94, 70 (done), then 9, 65 (next).
 
 Why first: every later claim (350 MB RSS, RTF, “no clipping”, thermal behaviour)
 needs a measurement command. This phase is low risk and does not touch the

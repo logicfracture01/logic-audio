@@ -46,6 +46,33 @@ rust/target/release/logic-audio master input.wav --json
 rust/target/release/logic-audio doctor --json
 ```
 
+## Measurement and QA (Rust-only)
+
+The Rust CLI adds commands that the Node CLI does not have. They are the first
+slice of the 100-feature roadmap and are documented in `ROADMAP-100.md`.
+
+```sh
+# Real-time factor, peak RSS, chunk count and projected 1-hour time
+logic-audio bench --engine kokoro --voice am_michael --threads 4 --memory 800
+
+# PCM audit: LUFS, LRA, true peak, crest, noise floor, sibilance, DC,
+# silence ratio, clipping and NaN/Inf samples
+logic-audio inspect voice.wav --json
+
+# Fail a render that trips the QA gate (exit code 12, E_QA)
+logic-audio say --file book.txt -o book.wav --qa
+
+# Shell completion
+logic-audio completions bash > ~/.local/share/bash-completion/completions/logic-audio
+```
+
+`bench` accepts the same flags as `say`, disables the cache by default so an
+earlier render cannot shorten the sample, and renders to a temporary directory
+that is removed unless `--keep-work` is given. `inspect` streams decoded f32
+samples and never loads a whole file into memory. `--qa` runs the same audit on
+say/script/master output and fails on clipping, near-total silence, NaN/Inf or
+excessive DC offset.
+
 The same environment variables apply:
 
 - `LOGIC_AUDIO_CONFIG_DIR`, `LOGIC_AUDIO_CACHE_DIR`
@@ -79,7 +106,9 @@ directories.
   but metadata, duration and byte size match. Node itself is not stable across
   machines for native inference.
 - `doctor` reports a `rust` runtime check instead of `node`; this is the one
-  intentional schema difference.
+  intentional schema difference in existing commands.
+- `bench`, `inspect`, `completions` and `--qa` are Rust-only additions; they do
+  not exist in the Node CLI. The exit code `12` maps to `E_QA`.
 - OGG/Opus containers include a random stream serial in both runtimes, so those
   bytes differ run-to-run and are not compared byte-for-byte.
 - The invalid-JSON config hint uses the crate's own parser wording rather than

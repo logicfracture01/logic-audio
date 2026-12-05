@@ -5,6 +5,7 @@
 //! No runtime crates: JSON, hashing, HTTP and terminal handling are local.
 
 mod audio;
+mod audit;
 mod cache;
 mod config;
 mod engines;
@@ -204,7 +205,7 @@ fn output_spec() -> Spec {
     }
     for key in [
         "ssml", "raw", "words", "play", "wait", "cache", "normalize", "denoise", "deess",
-        "keep-work",
+        "keep-work", "qa",
     ] {
         s.insert(key, def(OptType::Bool));
     }
@@ -353,6 +354,7 @@ fn normalize_command(name: &str) -> String {
         "voice" | "list-voices" => "voices".into(),
         "check" => "doctor".into(),
         "caps" => "capabilities".into(),
+        "audit" => "inspect".into(),
         "-h" | "--help" => "help".into(),
         "-V" | "--version" => "version".into(),
         "" => "help".into(),
@@ -719,6 +721,16 @@ fn emit_warnings(out: &Out, warnings: &[String]) {
     }
 }
 
+/// Run the optional QA gate on a finished render. `--qa` is a Rust-only flag
+/// (the Node CLI has no equivalent), so it only appears where we choose to
+/// call it.
+fn qa_check(opts: &Opts, path: &str) -> Result<()> {
+    if !opts.bool("qa") || path.is_empty() || path == "-" {
+        return Ok(());
+    }
+    audit::qa_gate(Path::new(path))
+}
+
 // ─────────────────────────── main ───────────────────────────
 
 fn main() {
@@ -787,8 +799,8 @@ fn dispatch(
     }
 
     let known = [
-        "say", "script", "master", "analyze", "voices", "doctor", "cache", "config", "runs",
-        "capabilities",
+        "say", "script", "master", "analyze", "inspect", "bench", "voices", "doctor", "cache",
+        "config", "runs", "capabilities", "completions",
     ];
     if !known.contains(&command) {
         let near = util::nearest(raw_command, &known.iter().map(|s| s.to_string()).collect::<Vec<_>>());
@@ -819,12 +831,15 @@ fn dispatch(
             (data.clone(), warnings_of(&data))
         }
         "analyze" => (cmd_analyze(args, out)?, Vec::new()),
+        "inspect" => (cmd_inspect(args, out)?, Vec::new()),
+        "bench" => (cmd_bench(args, out, dry_run)?, Vec::new()),
         "voices" => (cmd_voices(args, out, dry_run)?, Vec::new()),
         "doctor" => (cmd_doctor(args, out)?, Vec::new()),
         "cache" => (cmd_cache(args, out, dry_run)?, Vec::new()),
         "config" => (cmd_config(args, out, dry_run)?, Vec::new()),
         "runs" => (cmd_runs(args, out, dry_run)?, Vec::new()),
         "capabilities" => (cmd_capabilities(out)?, Vec::new()),
+        "completions" => (cmd_completions(args, out)?, Vec::new()),
         _ => unreachable!(),
     };
     Ok((command.to_string(), data, warnings))
@@ -895,6 +910,11 @@ fn cmd_say(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
         "",
     )?;
     let mut data = result.data;
+    if !dry_run {
+        if let Some(outp) = data.get("output").and_then(|v| v.as_str()) {
+            qa_check(&opts, outp)?;
+        }
+    }
     add_subtitles(&opts, &mut data)?;
     let warnings = warnings_of(&data);
     if let Some(buffer) = result.buffer {
@@ -1068,6 +1088,11 @@ fn cmd_script(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
             let prefix = format!("chapter-{:02}:", i + 1);
             let r = synthesize_speech(None, Some(&chapter.items), &o, &rt.config, run.as_mut(), &prefix)?;
             let mut d = r.data;
+            if !dry_run {
+                if let Some(outp) = d.get("output").and_then(|v| v.as_str()) {
+                    qa_check(&opts, outp)?;
+                }
+            }
             add_subtitles(&opts, &mut d)?;
             let duration = d.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
             total += duration;
@@ -1141,6 +1166,11 @@ fn cmd_script(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
     audio_opts.out = Some(resolved);
     let r = synthesize_speech(None, Some(&items), &audio_opts, &rt.config, run.as_mut(), "")?;
     let mut data = r.data;
+    if !dry_run {
+        if let Some(outp) = data.get("output").and_then(|v| v.as_str()) {
+            qa_check(&opts, outp)?;
+        }
+    }
     add_subtitles(&opts, &mut data)?;
     data.set("title", json::s(&title));
     data.set(
@@ -1368,7 +1398,7 @@ fn cmd_master(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
     ] {
         spec.insert(key, def(OptType::Str));
     }
-    for key in ["denoise", "deess", "normalize", "trim-silence", "concat", "keep-work"] {
+    for key in ["denoise", "deess", "normalize", "trim-silence", "concat", "keep-work", "qa"] {
         spec.insert(key, def(OptType::Bool));
     }
     let (opts, positional) = parse_args(args, &spec, "master")?;
@@ -1592,6 +1622,9 @@ fn cmd_master(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
         };
         let mastered = master(&source, &master_target, &opts_master)?;
         enforce_output_size(&rt.limits, &mastered.file)?;
+        if target_out != "-" {
+            qa_check(&opts, &mastered.file.to_string_lossy())?;
+        }
         let info = probe(&mastered.file)?;
         let mut result = json::o(vec![
             ("output", json::s(if target_out == "-" { "-" } else { &target_out })),
@@ -1686,6 +1719,419 @@ fn cmd_analyze(args: &[String], out: &Out) -> Result<Value> {
     } else {
         Ok(json::o(vec![("files", json::a(files))]))
     }
+}
+
+// ─────────────────────────── inspect ───────────────────────────
+
+fn cmd_inspect(args: &[String], out: &Out) -> Result<Value> {
+    let mut spec = Spec::new();
+    spec.insert("sample-rate", def(OptType::Str));
+    let (opts, positional) = parse_args(args, &spec, "inspect")?;
+    if positional.is_empty() {
+        return util::fail(
+            "E_USAGE",
+            "inspect needs an audio file",
+            "logic-audio inspect voice.wav",
+        );
+    }
+    let rate = match opts.str("sample-rate") {
+        Some(v) => Some(check_range(util::parse_number(v, "sample rate")?, 8000.0, 384000.0, "sample rate")?),
+        None => None,
+    };
+    let mut files: Vec<Value> = Vec::new();
+    for p in &positional {
+        let expanded = PathBuf::from(expand_home(p));
+        let file = std::path::absolute(&expanded).unwrap_or(expanded);
+        if !file.exists() {
+            return util::fail(
+                "E_NOT_FOUND",
+                format!("audio file not found: {}", file.display()),
+                "",
+            );
+        }
+        let info = probe(&file)?;
+        let Some(stats) = audit::inspect_file(&file, rate) else {
+            return util::fail(
+                "E_FFMPEG",
+                format!("cannot decode {}", file.display()),
+                "check that ffmpeg can read it",
+            );
+        };
+        let loud = analyze_loudness(&file);
+        files.push(audit::stats_json(&file, &stats, &info, loud.as_ref()));
+    }
+    if !out.json {
+        let colors = Colors::new();
+        let rows: Vec<Vec<String>> = files
+            .iter()
+            .map(|f| {
+                let num = |key: &str| {
+                    f.get(key)
+                        .and_then(|v| v.as_f64())
+                        .map(|v| format!("{v:.1}"))
+                        .unwrap_or_else(|| "?".into())
+                };
+                let ok = f
+                    .get("qa")
+                    .and_then(|q| q.get("ok"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                vec![
+                    Path::new(f.get("file").and_then(|v| v.as_str()).unwrap_or(""))
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    format_duration(f.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0)),
+                    num("integratedLufs"),
+                    num("peakDb"),
+                    num("crestDb"),
+                    num("noiseFloorDb"),
+                    num("sibilanceDb"),
+                    format!("{:.3}%", f.get("clippedRatio").and_then(|v| v.as_f64()).unwrap_or(0.0) * 100.0),
+                    if ok { "ok".into() } else { "issues".into() },
+                ]
+            })
+            .collect();
+        human(
+            out,
+            &ui::table(
+                colors,
+                &["file", "duration", "LUFS", "peak", "crest", "noise", "sibilance", "clip", "qa"],
+                &rows,
+                "  ",
+            ),
+        );
+        for f in &files {
+            if let Some(issues) = f
+                .get("qa")
+                .and_then(|q| q.get("issues"))
+                .and_then(|v| v.as_array())
+            {
+                for issue in issues {
+                    let code = issue.get("code").and_then(|v| v.as_str()).unwrap_or("?");
+                    let msg = issue.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                    human(out, &format!("  ! {code}: {msg}"));
+                }
+            }
+        }
+    }
+    if files.len() == 1 {
+        Ok(files.remove(0))
+    } else {
+        Ok(json::o(vec![("files", json::a(files))]))
+    }
+}
+
+// ─────────────────────────── bench ───────────────────────────
+
+const BENCH_TEXT: &str = "Logic Audio turns plain text into clean, mastered speech without a cloud \
+round trip. It chunks long documents, keeps every finished chunk on disk, and can \
+resume after a crash. This paragraph is the default benchmark sample: it is long \
+enough to get past model warm-up and short enough to finish inside one phone \
+session. Speech should sound natural, with steady pacing and no clicks between \
+sentences. The quick brown fox jumps over the lazy dog while the narrator keeps a \
+calm, even tone. Numbers such as 2026 and 42.5 are spoken clearly, and punctuation \
+gets a short, believable pause.";
+
+fn cmd_bench(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
+    if dry_run {
+        return util::fail(
+            "E_USAGE",
+            "bench cannot run with --dry-run",
+            "bench needs a real render to measure time and memory",
+        );
+    }
+    let spec = output_spec();
+    let (mut opts, positional) = parse_args(args, &spec, "bench")?;
+    let cfg = load_cfg()?;
+    let text = collect_text(&opts, &positional)?;
+    let text = if text.trim().is_empty() {
+        BENCH_TEXT.to_string()
+    } else {
+        text
+    };
+    // A benchmark must not be shortened by an earlier render.
+    if opts.map.get("cache").is_none() {
+        opts.map.insert("cache".into(), OptVal::Bool(false));
+    }
+    let rt = prepare_runtime(&opts, &cfg)?;
+    let mut audio_opts = common_audio_opts(&opts, &rt.config)?;
+    if audio_opts.out.as_deref() == Some("-") {
+        return util::fail("E_USAGE", "bench needs a real output file", "");
+    }
+    let work = audio::temp_dir("logic-audio-bench-");
+    let ext = format_info(&audio_opts.format).map(|f| f.ext).unwrap_or("wav");
+    let sample_out = work.join(format!("bench.{ext}"));
+    audio_opts.out = Some(sample_out.to_string_lossy().to_string());
+    audio_opts.dry_run = false;
+    audio_opts.json = out.json;
+    audio_opts.limits = Some(rt.limits.clone());
+    audio_opts.deadline = Some(rt.deadline.clone());
+    audio_opts.lexicon = load_lexicon_for(&opts, &rt.config)?;
+
+    let started = Instant::now();
+    let result = synthesize_speech(Some(&text), None, &audio_opts, &rt.config, None, "");
+    let wall = started.elapsed().as_secs_f64();
+    let result = match result {
+        Ok(r) => r,
+        Err(err) => {
+            if !opts.bool("keep-work") {
+                util::safe_rm(&work);
+            }
+            return Err(err);
+        }
+    };
+    let data = result.data;
+    let audio_seconds = data.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let peak_rss = util::peak_rss_mb();
+    let child_rss = util::children_peak_rss_mb();
+    let rtf = if audio_seconds > 0.0 { wall / audio_seconds } else { 0.0 };
+    let projected = rtf * 3600.0;
+    let mut payload = json::o(vec![
+        (
+            "engine",
+            data.get("engine").cloned().unwrap_or(Value::Null),
+        ),
+        ("voice", data.get("voice").cloned().unwrap_or(Value::Null)),
+        ("preset", data.get("preset").cloned().unwrap_or(Value::Null)),
+        ("format", data.get("format").cloned().unwrap_or(Value::Null)),
+        ("threads", json::n(rt.limits.threads as f64)),
+        ("memoryMB", json::n(rt.limits.memory_mb as f64)),
+        ("chars", json::n(text.chars().count() as f64)),
+        ("audioSeconds", json::n((audio_seconds * 1000.0).round() / 1000.0)),
+        ("wallSeconds", json::n((wall * 1000.0).round() / 1000.0)),
+        ("realtimeFactor", json::n((rtf * 100.0).round() / 100.0)),
+        (
+            "audioPerWallSecond",
+            json::n(if wall > 0.0 {
+                ((audio_seconds / wall) * 1000.0).round() / 1000.0
+            } else {
+                0.0
+            }),
+        ),
+        ("peakRssMb", json::n((peak_rss * 10.0).round() / 10.0)),
+        ("childPeakRssMb", json::n((child_rss * 10.0).round() / 10.0)),
+        (
+            "chunkCount",
+            data.get("chunkCount").cloned().unwrap_or(json::n(0)),
+        ),
+        (
+            "chunksCached",
+            data.get("chunksCached").cloned().unwrap_or(json::n(0)),
+        ),
+        (
+            "bytes",
+            data.get("bytes").cloned().unwrap_or(json::n(0)),
+        ),
+        (
+            "projection",
+            json::o(vec![
+                ("oneHourAudioSeconds", json::n(3600.0)),
+                (
+                    "estimatedWallSeconds",
+                    json::n((projected * 10.0).round() / 10.0),
+                ),
+                (
+                    "estimatedWall",
+                    json::s(if rtf > 0.0 {
+                        format_duration(projected)
+                    } else {
+                        "—".into()
+                    }),
+                ),
+                (
+                    "note",
+                    json::s("conservative: includes about one model load; longer renders converge lower"),
+                ),
+            ]),
+        ),
+    ]);
+    if opts.bool("keep-work") {
+        payload.set(
+            "sampleOutput",
+            json::s(sample_out.to_string_lossy().to_string()),
+        );
+    } else {
+        util::safe_rm(&work);
+    }
+    if !out.json {
+        let engine = payload
+            .get("engine")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?");
+        let voice = payload.get("voice").and_then(|v| v.as_str()).unwrap_or("?");
+        let preset = payload.get("preset").and_then(|v| v.as_str()).unwrap_or("?");
+        let threads = payload.get("threads").and_then(|v| v.as_i64()).unwrap_or(0);
+        human(
+            out,
+            &format!(
+                "  bench  {engine} · {voice} · {preset} · {threads} thread(s)"
+            ),
+        );
+        human(
+            out,
+            &format!(
+                "  sample  {} chars → {} audio in {} wall",
+                text.chars().count(),
+                format_duration(audio_seconds),
+                format_duration(wall)
+            ),
+        );
+        human(
+            out,
+            &format!(
+                "  speed   {rtf:.2}× real-time ({:.2}× audio per wall second)",
+                if wall > 0.0 { audio_seconds / wall } else { 0.0 }
+            ),
+        );
+        human(
+            out,
+            &format!(
+                "  memory  peak {peak_rss:.1} MB RSS (largest child {child_rss:.1} MB)",
+            ),
+        );
+        human(
+            out,
+            &format!(
+                "  chunks  {} ({} cached)",
+                payload.get("chunkCount").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                payload.get("chunksCached").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            ),
+        );
+        human(
+            out,
+            &format!("  project 1 h audio ≈ {}", format_duration(projected)),
+        );
+        human(
+            out,
+            "  note    projection includes about one model load, so it is conservative",
+        );
+    }
+    Ok(payload)
+}
+
+// ─────────────────────────── completions ───────────────────────────
+
+fn completion_script(shell: &str) -> Result<String> {
+    let commands = [
+        "say", "script", "master", "analyze", "inspect", "bench", "voices", "doctor", "cache",
+        "config", "runs", "capabilities", "completions", "help", "version",
+    ];
+    let say_flags = [
+        "--out", "-o", "--format", "-f", "--text", "-t", "--file", "--voice", "--engine",
+        "--preset", "--rate", "--pitch", "--volume", "--gap", "--paragraph-gap", "--sample-rate",
+        "--lufs", "--true-peak", "--room", "--presence", "--bass", "--comp", "--highpass",
+        "--lowpass", "--max-chars", "--srt", "--vtt", "--words", "--ssml", "--raw", "--qa",
+        "--play", "--wait", "--cache", "--no-cache", "--threads", "--memory", "--timeout",
+        "--retries", "--resume", "--state", "--fresh", "--no-state", "--keep-work",
+        "--json", "-j", "--quiet", "-q", "--verbose", "--dry-run", "--help", "-h",
+    ];
+    let global = ["--json", "-j", "--quiet", "-q", "--verbose", "--dry-run", "--help", "-h", "--version"];
+    let words = |list: &[&str]| list.join(" ");
+    let script = match shell {
+        "bash" => format!(
+            "# bash completion for logic-audio\n\
+             _logic_audio() {{\n\
+               local cur prev\n\
+               cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n\
+               prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"\n\
+               case \"$prev\" in\n\
+                 --engine) COMPREPLY=( $(compgen -W \"auto kokoro piper native espeak openai elevenlabs\" -- \"$cur\") ); return ;;\n\
+                 --format|-f) COMPREPLY=( $(compgen -W \"wav mp3 ogg opus flac\" -- \"$cur\") ); return ;;\n\
+                 --preset|--emotion|--style) COMPREPLY=( $(compgen -W \"natural narration audiobook calm excited whisper\" -- \"$cur\") ); return ;;\n\
+                 --room) COMPREPLY=( $(compgen -W \"none small medium large\" -- \"$cur\") ); return ;;\n\
+                 --threads|--memory|--timeout|--retries|--max-chars|--rate|--pitch|--volume|--lufs|--true-peak) return ;;\n\
+                 --resume|--state|--file|--voice|--out|-o|--lexicon) COMPREPLY=( $(compgen -f -- \"$cur\") ); return ;;\n\
+               esac\n\
+               if [[ $COMP_CWORD -eq 1 ]]; then COMPREPLY=( $(compgen -W \"{commands} {global}\" -- \"$cur\") ); return; fi\n\
+               case \"${{COMP_WORDS[1]}}\" in\n\
+                 say|script|master|bench) COMPREPLY=( $(compgen -W \"{sayflags}\" -- \"$cur\") ) ;;\n\
+                 completions) COMPREPLY=( $(compgen -W \"bash zsh fish powershell\" -- \"$cur\") ) ;;\n\
+                 *) COMPREPLY=( $(compgen -W \"{global}\" -- \"$cur\") ) ;;\n\
+               esac\n\
+             }}\n\
+             complete -F _logic_audio logic-audio\n",
+            commands = words(&commands),
+            global = words(&global),
+            sayflags = words(&say_flags),
+        ),
+        "zsh" => format!(
+            "#compdef logic-audio\n\
+             _logic_audio() {{\n\
+               local -a commands\n\
+               commands=({commands})\n\
+               if (( CURRENT == 2 )); then\n\
+                 _describe 'command' commands\n\
+                 _arguments '*: :->args'\n\
+                 return\n\
+               fi\n\
+               _arguments \\\n\
+                 '--engine[engine]:engine:(auto kokoro piper native espeak openai elevenlabs)' \\\n\
+                 '--format[format]:format:(wav mp3 ogg opus flac)' \\\n\
+                 '--preset[preset]:preset:(natural narration audiobook calm excited whisper)' \\\n\
+                 '--room[room]:room:(none small medium large)' \\\n\
+                 '--threads[threads]:n:' '--memory[MB]:mb:' '--timeout[seconds]:s:' \\\n\
+                 '--json[JSON output]' '--quiet[no human output]' '--dry-run[plan only]' \\\n\
+                 '*:file:_files'\n\
+             }}\n\
+             _logic_audio \"$@\"\n",
+            commands = commands.iter().map(|c| format!("\"{c}\"")).collect::<Vec<_>>().join(" "),
+        ),
+        "fish" => {
+            let mut s = String::from("# fish completion for logic-audio\n");
+            for c in commands {
+                s.push_str(&format!(
+                    "complete -c logic-audio -n __fish_use_subcommand -a {c}\n"
+                ));
+            }
+            for f in say_flags.iter().filter(|f| f.starts_with("--")) {
+                s.push_str(&format!("complete -c logic-audio -l {}\n", f.trim_start_matches("--")));
+            }
+            s
+        }
+        "powershell" => format!(
+            "Register-ArgumentCompleter -Native -CommandName logic-audio -ScriptBlock {{\n\
+               param($wordToComplete, $commandAst, $cursorPosition)\n\
+               $commands = @({commands})\n\
+               $flags = @({flags})\n\
+               ($commands + $flags) | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{\n\
+                 [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n\
+               }}\n\
+             }}\n",
+            commands = commands.iter().map(|c| format!("'{c}'")).collect::<Vec<_>>().join(", "),
+            flags = say_flags.iter().map(|f| format!("'{f}'")).collect::<Vec<_>>().join(", "),
+        ),
+        other => {
+            return util::fail(
+                "E_USAGE",
+                format!("unknown shell \"{other}\""),
+                "use bash, zsh, fish or powershell",
+            )
+        }
+    };
+    Ok(script)
+}
+
+fn cmd_completions(args: &[String], out: &Out) -> Result<Value> {
+    let (_, positional) = parse_args(args, &Spec::new(), "completions")?;
+    let Some(shell) = positional.first() else {
+        return util::fail(
+            "E_USAGE",
+            "completions needs a shell",
+            "logic-audio completions bash > ~/.local/share/bash-completion/completions/logic-audio",
+        );
+    };
+    let script = completion_script(&shell.to_lowercase())?;
+    if out.json {
+        return Ok(json::o(vec![
+            ("shell", json::s(shell.to_lowercase())),
+            ("script", json::s(script)),
+        ]));
+    }
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(script.as_bytes());
+    let _ = stdout.flush();
+    Ok(json::o(vec![("shell", json::s(shell.to_lowercase()))]))
 }
 
 // ─────────────────────────── voices ───────────────────────────
@@ -2282,12 +2728,15 @@ fn cmd_capabilities(out: &Out) -> Result<Value> {
         ("script", "Render a multi-speaker script or audiobook"),
         ("master", "Clean, loudness-normalize and export an existing recording"),
         ("analyze", "Measure integrated loudness, loudness range and true peak"),
+        ("inspect", "Full PCM audit: crest, noise floor, sibilance, clipping, NaN"),
+        ("bench", "Measure real-time factor, peak RSS and projected render time"),
         ("voices", "List installed voices, or install Kokoro/Piper models"),
         ("doctor", "Check ffmpeg, engines, voices, playback and cache"),
         ("cache", "Inspect or clean the synthesis cache"),
         ("config", "Show paths and configuration"),
         ("runs", "List, inspect and clean crash-recovery run journals"),
         ("capabilities", "Machine-readable feature list for agents"),
+        ("completions", "Shell completion scripts for bash, zsh, fish and powershell"),
     ];
     let commands_json: Vec<Value> = commands.iter().map(|(name, summary)| json::o(vec![
         ("name", json::s(*name)),
@@ -2306,6 +2755,7 @@ fn cmd_capabilities(out: &Out) -> Result<Value> {
         ("E_STATE", json::s("run state missing, corrupted or for different input")),
         ("E_BUSY", json::s("run or download is locked by another process")),
         ("E_LIMIT", json::s("timeout, chunk or output-size limit reached")),
+        ("E_QA", json::s("rendered audio failed the quality gate")),
         ("E_INTERNAL", json::s("unexpected failure")),
     ]);
     let exit_codes = json::o(vec![
@@ -2313,6 +2763,7 @@ fn cmd_capabilities(out: &Out) -> Result<Value> {
         ("NOT_FOUND", json::n(3.0)), ("ENGINE", json::n(4.0)), ("IO", json::n(5.0)),
         ("FFMPEG", json::n(6.0)), ("NETWORK", json::n(7.0)), ("RESOURCE", json::n(8.0)),
         ("STATE", json::n(9.0)), ("BUSY", json::n(10.0)), ("LIMIT", json::n(11.0)),
+        ("QA", json::n(12.0)),
     ]);
     let data = json::o(vec![
         ("name", json::s("logic-audio")),
@@ -2560,12 +3011,15 @@ fn help_text(out: &Out, args: &[String]) -> Value {
         vec!["script <file>".to_string(), "Multi-speaker script / audiobook, optional chapter split".to_string()],
         vec!["master <file>".to_string(), "Fix and master an existing recording".to_string()],
         vec!["analyze <file>".to_string(), "Measure integrated LUFS, LRA and true peak".to_string()],
+        vec!["inspect <file>".to_string(), "Full PCM audit: crest, noise floor, sibilance, clipping, NaN".to_string()],
+        vec!["bench".to_string(), "Measure real-time factor, peak RSS and projected render time".to_string()],
         vec!["voices".to_string(), "List voices, install Kokoro/Piper models (--install NAME)".to_string()],
         vec!["doctor".to_string(), "Check ffmpeg, engines, voices and playback".to_string()],
         vec!["cache".to_string(), "Stats / prune / clear the synthesis cache".to_string()],
         vec!["runs".to_string(), "List / inspect / clean resumable run journals".to_string()],
         vec!["config".to_string(), "Show paths and settings, or create a config".to_string()],
         vec!["capabilities".to_string(), "Machine-readable feature list (use --json)".to_string()],
+        vec!["completions <shell>".to_string(), "Shell completion for bash, zsh, fish or powershell".to_string()],
         vec!["help [command]".to_string(), "This help, or detailed help for one command".to_string()],
         vec!["version".to_string(), "Print the version".to_string()],
     ];
@@ -2626,6 +3080,7 @@ fn help_topic(c: Colors, topic: &str) -> Option<String> {
                 help_row("--ssml", "auto", "Parse SSML instead of bracket markup"),
                 help_row("--raw", "off", "Do not strip Markdown"),
                 help_row("--words", "off", "Word timings (approximate) in JSON"),
+                help_row("--qa", "off", "Fail the render if the PCM audit finds clipping, silence, NaN or bad DC"),
                 help_row("--srt [PATH]", "—", "Write SRT subtitles from segment timings"),
                 help_row("--vtt [PATH]", "—", "Write WebVTT subtitles"),
                 help_row("--subtitles PATH", "—", "Either .srt or .vtt, inferred by extension"),
@@ -2678,7 +3133,8 @@ fn help_topic(c: Colors, topic: &str) -> Option<String> {
             examples = ui::heading(c, "Examples"),
         ),
         "master" => format!(
-            "{banner}\n\n{title}\n  Apply the same studio chain to any recording: cleanup, de-ess, EQ,\n  compression, EBU R128 loudness, limiter, export.\n\n{options}\n  -o, --out PATH         Output (default: <name>.mastered.wav)\n  -f, --format FMT       wav, mp3, ogg, opus, flac\n  --lufs N               Target loudness (default -16)\n  --true-peak N          Ceiling (default -1.5 dBTP)\n  --denoise              FFT denoise\n  --no-deess             Disable de-esser\n  --no-normalize         Skip loudness normalization\n  --room SIZE            Ambience: none, small, medium, large\n  --fade-in SEC          Fade in\n  --fade-out SEC         Fade out\n  --trim-silence         Trim leading/trailing silence\n  --concat               Join several inputs before mastering\n  --gap MS               Silence between concatenated inputs\n  --highpass HZ          Default 75\n  --lowpass HZ           Default off\n  --presence DB          Presence EQ around 3 kHz\n  --bass DB              Warmth around 180 Hz\n  --comp 0..1            Compression amount\n  --sample-rate HZ       Output sample rate\n\n{examples}\n  logic-audio master take.wav -o clean.wav --lufs -16 --denoise\n  logic-audio master a.wav b.wav --concat --gap 400 -o joined.wav",
+            "{banner}\n\n{title}\n  Apply the same studio chain to any recording: cleanup, de-ess, EQ,\n  compression, EBU R128 loudness, limiter, export.\n\n{options}\n  -o, --out PATH         Output (default: <name>.mastered.wav)\n  -f, --format FMT       wav, mp3, ogg, opus, flac\n  --lufs N               Target loudness (default -16)\n  --true-peak N          Ceiling (default -1.5 dBTP)\n  --denoise              FFT denoise\n  --no-deess             Disable de-esser\n  --no-normalize         Skip loudness normalization\n  --room SIZE            Ambience: none, small, medium, large\n  --fade-in SEC          Fade in\n  --fade-out SEC         Fade out\n  --trim-silence         Trim leading/trailing silence\n  --concat               Join several inputs before mastering\n  --gap MS               Silence between concatenated inputs\n  --highpass HZ          Default 75\n  --lowpass HZ           Default off\n  --presence DB          Presence EQ around 3 kHz\n  --bass DB              Warmth around 180 Hz\n  --comp 0..1            Compression amount\n  --sample-rate HZ       Output sample rate
+  --qa                   Fail if the PCM audit finds clipping/silence/NaN\n\n{examples}\n  logic-audio master take.wav -o clean.wav --lufs -16 --denoise\n  logic-audio master a.wav b.wav --concat --gap 400 -o joined.wav",
             banner = banner,
             title = ui::heading(c, "logic-audio master <file>"),
             options = ui::heading(c, "Options"),
@@ -2688,6 +3144,21 @@ fn help_topic(c: Colors, topic: &str) -> Option<String> {
             "{banner}\n\n{title}\n  Measure the actual file with EBU R128: integrated loudness, loudness range\n  and true peak. Use it to verify a master instead of trusting the request.\n\n  logic-audio analyze voice.wav\n  logic-audio analyze take.mp3 --json",
             banner = banner,
             title = ui::heading(c, "logic-audio analyze <file…>"),
+        ),
+        "inspect" => format!(
+            "{banner}\n\n{title}\n  Stream-decode a file and report PCM health: integrated LUFS, LRA, true peak,\n  peak/RMS, crest factor, noise floor, sibilance (4-10 kHz relative energy),\n  DC offset, silence ratio, clipping and NaN/Inf samples. Ends with a QA verdict.\n\n  --sample-rate HZ   Decode at a specific rate (default: the file's rate)\n\n  logic-audio inspect voice.wav\n  logic-audio inspect take.wav --json\n  logic-audio inspect *.wav\n\n  Use --qa on say/script/master to fail a render that trips these checks.",
+            banner = banner,
+            title = ui::heading(c, "logic-audio inspect <file…>"),
+        ),
+        "bench" => format!(
+            "{banner}\n\n{title}\n  Synthesize a sample with the real pipeline and report wall time, audio time,\n  real-time factor, chunk count, peak RSS and the projected time for one hour\n  of audio. Cache is off unless you pass --cache.\n\n  It accepts the same flags as say, so bench the exact configuration you plan\n  to use:\n\n  logic-audio bench --engine kokoro --voice am_michael --threads 4 --memory 800\n  logic-audio bench --file chapter1.txt --preset audiobook --format mp3\n  logic-audio bench --json\n\n  Keep the rendered sample with --keep-work to listen to it or inspect it.",
+            banner = banner,
+            title = ui::heading(c, "logic-audio bench [text…]"),
+        ),
+        "completions" => format!(
+            "{banner}\n\n{title}\n  Print a completion script for your shell. Commands, common flags and some\n  value lists are included.\n\n  logic-audio completions bash > ~/.local/share/bash-completion/completions/logic-audio\n  logic-audio completions zsh  > ~/.zfunc/_logic-audio\n  logic-audio completions fish > ~/.config/fish/completions/logic-audio.fish\n  logic-audio completions powershell\n\n  Add --json to get the script as data.",
+            banner = banner,
+            title = ui::heading(c, "logic-audio completions <shell>"),
         ),
         "voices" => format!(
             "{banner}\n\n{title}\n  List installed Kokoro and Piper models, plus eSpeak fallback voices.\n\n  --install NAME      Download Kokoro (default) or a Piper voice\n  --dir DIR           Install into a specific directory\n  --force             Re-download an existing voice\n  --engine kokoro|piper|espeak\n  --all               List every eSpeak voice\n  --catalog           Show where voices come from\n\n  Install examples:\n  logic-audio voices --install kokoro            # 82M model + am_michael\n  logic-audio voices --install kokoro:af_bella\n  logic-audio voices --install kokoro\n  logic-audio voices --install en_US-lessac-medium\n\n  Models are found in PIPER_VOICE_PATH, ~/voices, ~/.local/share/piper,\n  ./voices and ./piper-voices. Kokoro lives in a kokoro/ subdirectory.",

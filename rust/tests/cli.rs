@@ -167,3 +167,39 @@ fn config_init_writes_a_reusable_file() {
     assert!(shown.status.success(), "{}", stderr(&shown));
     assert!(stdout(&shown).contains("\"ok\": true"));
 }
+
+#[test]
+fn completions_cover_each_shell() {
+    let home = TempDir::new("completions");
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let out = run(&home, &["completions", shell]);
+        assert!(out.status.success(), "{}: {}", shell, stderr(&out));
+        let text = stdout(&out);
+        assert!(text.contains("logic-audio"), "{shell}: {text}");
+        assert!(text.contains("say"), "{shell}: {text}");
+    }
+    let json = run(&home, &["completions", "bash", "--json"]);
+    assert!(json.status.success(), "{}", stderr(&json));
+    assert!(stdout(&json).contains("\"script\""));
+}
+
+#[test]
+fn inspect_rejects_missing_files() {
+    let home = TempDir::new("inspect-missing");
+    let out = run(&home, &["inspect", "nope.wav", "--json"]);
+    assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    assert!(stdout(&out).contains("E_NOT_FOUND"));
+}
+
+#[test]
+fn capabilities_lists_the_new_commands_and_qa_exit() {
+    let home = TempDir::new("caps-new");
+    let out = run(&home, &["capabilities", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    for name in ["inspect", "bench", "completions"] {
+        assert!(text.contains(&format!("\"{name}\"")), "missing {name} in {text}");
+    }
+    assert!(text.contains("E_QA"));
+    assert!(text.contains("\"QA\": 12"));
+}

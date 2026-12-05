@@ -23,6 +23,7 @@ pub enum Exit {
     State = 9,
     Busy = 10,
     Limit = 11,
+    Qa = 12,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +58,7 @@ impl LogicError {
             "E_STATE" => Exit::State as i32,
             "E_BUSY" => Exit::Busy as i32,
             "E_LIMIT" => Exit::Limit as i32,
+            "E_QA" => Exit::Qa as i32,
             _ => Exit::Internal as i32,
         }
     }
@@ -631,6 +633,76 @@ pub fn pid_alive(pid: u32) -> bool {
         return false;
     }
     Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Peak resident set size of this process in MB (Linux VmHWM, VmRSS fallback).
+pub fn peak_rss_mb() -> f64 {
+    let Ok(text) = fs::read_to_string("/proc/self/status") else {
+        return 0.0;
+    };
+    let mut hwm = None;
+    let mut rss = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("VmHWM:") {
+            hwm = parse_kb(v);
+        } else if let Some(v) = line.strip_prefix("VmRSS:") {
+            rss = parse_kb(v);
+        }
+    }
+    hwm.or(rss).map(|kb| kb / 1024.0).unwrap_or(0.0)
+}
+
+fn parse_kb(value: &str) -> Option<f64> {
+    value
+        .trim()
+        .split_whitespace()
+        .next()
+        .and_then(|v| v.parse::<f64>().ok())
+}
+
+/// Peak RSS of already-reaped child processes in MB (Linux only, KiB units).
+#[cfg(target_os = "linux")]
+pub fn children_peak_rss_mb() -> f64 {
+    #[repr(C)]
+    struct Timeval {
+        tv_sec: i64,
+        tv_usec: i64,
+    }
+    #[repr(C)]
+    struct Rusage {
+        ru_utime: Timeval,
+        ru_stime: Timeval,
+        ru_maxrss: i64,
+        ru_ixrss: i64,
+        ru_idrss: i64,
+        ru_isrss: i64,
+        ru_minflt: i64,
+        ru_majflt: i64,
+        ru_nswap: i64,
+        ru_inblock: i64,
+        ru_oublock: i64,
+        ru_msgsnd: i64,
+        ru_msgrcv: i64,
+        ru_nsignals: i64,
+        ru_nvcsw: i64,
+        ru_nivcsw: i64,
+    }
+    extern "C" {
+        fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+    }
+    const RUSAGE_CHILDREN: i32 = -1;
+    let mut usage = unsafe { std::mem::zeroed::<Rusage>() };
+    let rc = unsafe { getrusage(RUSAGE_CHILDREN, &mut usage) };
+    if rc == 0 && usage.ru_maxrss > 0 {
+        usage.ru_maxrss as f64 / 1024.0
+    } else {
+        0.0
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn children_peak_rss_mb() -> f64 {
+    0.0
 }
 
 #[cfg(test)]

@@ -9,6 +9,10 @@ should start with [README.md](README.md).
 - Rust port: `rust/target/release/logic-audio <command> [options]` (same
   contract; build with `cd rust && cargo build --release`, see
   [rust/README.md](rust/README.md))
+- Rust-only extras: `bench` (real render → RTF, peak RSS, 1-hour projection),
+  `inspect` (streamed PCM audit: crest, noise floor, sibilance, clipping, NaN),
+  `completions`, and `--qa` (fail a render that trips the audit; exit 12,
+  `E_QA`). Node remains the reference for existing commands.
 - Runtime: Node.js >= 18, ESM, zero npm dependencies
 - Local engines: Kokoro-82M and Piper/VITS through the bundled ONNX Runtime C
   runner; eSpeak-ng as fallback. Cloud: OpenAI, ElevenLabs.
@@ -33,6 +37,9 @@ curl -fsSL https://raw.githubusercontent.com/logicfracture01/logic-audio/master/
    `logic-audio runs clean` instead.
 7. Treat audio/model downloads as network I/O: they can be resumed, but do not
    run two installs of the same voice concurrently (`E_BUSY`).
+8. Before a long render, run `bench` with the exact flags you plan to use and
+   keep `peakRssMb` below the phone's free RAM. After rendering, `inspect` (or
+   `--qa`) catches clipping, silence and NaN before a listener does.
 
 ## Fast path
 
