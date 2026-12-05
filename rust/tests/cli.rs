@@ -203,3 +203,16 @@ fn capabilities_lists_the_new_commands_and_qa_exit() {
     assert!(text.contains("E_QA"));
     assert!(text.contains("\"QA\": 12"));
 }
+
+#[test]
+fn invalid_core_and_thermal_modes_are_usage_errors() {
+    let home = TempDir::new("cores");
+    for (flag, value) in [("--cores", "medium"), ("--thermal", "always")] {
+        let out = run(
+            &home,
+            &["say", "hello", flag, value, "--json", "--engine", "espeak"],
+        );
+        assert_eq!(out.status.code(), Some(2), "{}: {}", flag, stderr(&out));
+        assert!(stdout(&out).contains("E_USAGE"), "{flag}: {}", stdout(&out));
+    }
+}

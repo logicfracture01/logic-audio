@@ -661,7 +661,7 @@ fn parse_kb(value: &str) -> Option<f64> {
 }
 
 /// Peak RSS of already-reaped child processes in MB (Linux only, KiB units).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn children_peak_rss_mb() -> f64 {
     #[repr(C)]
     struct Timeval {
@@ -700,7 +700,7 @@ pub fn children_peak_rss_mb() -> f64 {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub fn children_peak_rss_mb() -> f64 {
     0.0
 }

@@ -35,8 +35,8 @@ use config::{
 };
 use json::Value;
 use limits::{
-    apply_nice, enforce_output_size, limit_config, limits_summary, resolve_limits, Deadline,
-    Limits,
+    apply_cpu_affinity, apply_nice, cpu_topology, enforce_output_size, limit_config,
+    limits_summary, resolve_limits, thermal_snapshot, Deadline, Limits,
 };
 use output::Out;
 use presets::{get_preset, preset_names_with, PRESET_NAMES};
@@ -177,6 +177,8 @@ fn add_limits(spec: &mut Spec) {
         "min-free-mb",
         "min-free-disk-mb",
         "max-output-mb",
+        "cores",
+        "thermal",
     ] {
         spec.insert(key, def(OptType::Str));
     }
@@ -389,7 +391,7 @@ fn stable_options(opts: &Opts) -> Value {
         "resume", "state", "fresh", "dryRun", "keepWork", "cacheDir", "play", "wait", "json",
         "quiet", "verbose", "memory", "gpu", "gpu-device", "concurrency", "timeout",
         "engine-timeout", "nice", "retries", "max-chunks", "min-free-mb", "min-free-disk-mb",
-        "max-output-mb", "max-threads", "threads",
+        "max-output-mb", "max-threads", "threads", "cores", "thermal",
     ];
     let mut out = json::o(vec![]);
     for (key, value) in opts.map.iter() {
@@ -473,6 +475,16 @@ fn finish_run(run: Option<&mut Run>, result: &Value) {
 
 fn prepare_runtime(opts: &Opts, cfg: &Value) -> Result<Runtime> {
     let limits = resolve_limits(&opts.strings(), cfg)?;
+    let affinity = apply_cpu_affinity(&limits.cores)?;
+    if std::env::var("LOGIC_AUDIO_DEBUG").is_ok() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "limits: cores={} affinity={} thermalCap={}",
+            limits.cores,
+            affinity.compact(),
+            limits.thermal_cap
+        );
+    }
     let mut config = limit_config(cfg, &limits);
     let device = match limits.gpu.as_str() {
         "on" | "cuda" | "gpu" => "gpu",
@@ -1898,6 +1910,8 @@ fn cmd_bench(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
         ("format", data.get("format").cloned().unwrap_or(Value::Null)),
         ("threads", json::n(rt.limits.threads as f64)),
         ("memoryMB", json::n(rt.limits.memory_mb as f64)),
+        ("cores", json::s(&rt.limits.cores)),
+        ("thermalCap", json::n(rt.limits.thermal_cap as f64)),
         ("chars", json::n(text.chars().count() as f64)),
         ("audioSeconds", json::n((audio_seconds * 1000.0).round() / 1000.0)),
         ("wallSeconds", json::n((wall * 1000.0).round() / 1000.0)),
@@ -1963,10 +1977,17 @@ fn cmd_bench(args: &[String], out: &Out, dry_run: bool) -> Result<Value> {
         let voice = payload.get("voice").and_then(|v| v.as_str()).unwrap_or("?");
         let preset = payload.get("preset").and_then(|v| v.as_str()).unwrap_or("?");
         let threads = payload.get("threads").and_then(|v| v.as_i64()).unwrap_or(0);
+        let cores = payload.get("cores").and_then(|v| v.as_str()).unwrap_or("all");
+        let thermal_cap = payload.get("thermalCap").and_then(|v| v.as_i64()).unwrap_or(0);
         human(
             out,
             &format!(
-                "  bench  {engine} · {voice} · {preset} · {threads} thread(s)"
+                "  bench  {engine} · {voice} · {preset} · {threads} thread(s) · {cores} cores{}",
+                if thermal_cap > 0 {
+                    format!(" · thermal cap {thermal_cap}")
+                } else {
+                    String::new()
+                }
             ),
         );
         human(
@@ -2381,6 +2402,39 @@ fn cmd_doctor(args: &[String], out: &Out) -> Result<Value> {
     add!("free memory", free_mb >= limits.min_free_mb as f64, format!("{free_mb} MB free / {total_mb} MB"), "close other apps; the floor is limits.minFreeMB");
     let disk_free = resources.get("system").and_then(|s| s.get("disk")).and_then(|d| d.get("cwdFreeMB")).and_then(|v| v.as_f64());
     add!("free disk", disk_free.map(|d| d >= limits.min_free_disk_mb as f64).unwrap_or(true), disk_free.map(|d| format!("{d} MB free")).unwrap_or_else(|| "unknown".into()), "clear the cache or old runs; the floor is limits.minFreeDiskMB");
+    let topo = cpu_topology();
+    let core_count = topo.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
+    let big = topo.get("big").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+    let little = topo.get("little").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+    let max_mhz = topo.get("maxFreqMHz").and_then(|v| v.as_f64());
+    add!(
+        "cpu topology",
+        core_count > 0,
+        format!(
+            "{core_count} cores ({big} big, {little} little){}",
+            max_mhz.map(|m| format!(", max {m:.0} MHz")).unwrap_or_default()
+        ),
+        "core classes are read from cpufreq; use --cores big|little to pin"
+    );
+    let thermal = thermal_snapshot();
+    let max_c = thermal.get("maxC").and_then(|v| v.as_f64());
+    let cap = thermal.get("threadCap").and_then(|v| v.as_i64()).unwrap_or(0);
+    add!(
+        "thermal",
+        true,
+        format!(
+            "{}{}",
+            max_c
+                .map(|c| format!("{c:.1} C at {}", thermal.get("zone").and_then(|v| v.as_str()).unwrap_or("sensor")))
+                .unwrap_or_else(|| "no CPU sensor exposed".into()),
+            if cap > 0 {
+                format!("; throttling to {cap} thread(s)")
+            } else {
+                "; no throttle".into()
+            }
+        ),
+        "cool the phone or pass --thermal off to ignore the cap"
+    );
     add!("saved runs", true, list_runs(None, None, Some(1000)).len().to_string(), "logic-audio runs clean --keep 20");
 
     if opts.bool("synth") {
@@ -3025,7 +3079,9 @@ fn help_text(out: &Out, args: &[String]) -> Value {
         vec!["version".to_string(), "Print the version".to_string()],
     ];
     let text = format!(
-        "{banner}\n\n  Studio-grade text-to-speech for AI agents and the terminal.\n  Local neural voices through Logic Audio's own ONNX runner: Kokoro-82M and\n  Piper/VITS, with eSpeak as a fallback and cloud voices when you want them.\n  Every utterance is cleaned, de-essed, EQ'd, compressed and loudness-mastered.\n\n{commands}\n{cmdtable}\n\n{examples_head}\n  logic-audio say \"Welcome to Logic Audio.\" -o hello.wav\n  echo \"A long article…\" | logic-audio say -o article.mp3 --preset audiobook --srt\n  logic-audio say \"One.[pause 600] Two.\" --voice en_US-lessac-medium --words\n  logic-audio script story.txt -o story.wav --cast alice=en_US-amy-medium\n  logic-audio voices --install kokoro\n  logic-audio voices --install en_US-lessac-medium\n  logic-audio master raw.wav -o clean.wav --lufs -16 --denoise\n  logic-audio say --file book.md -o book.wav --resume\n  logic-audio runs\n\n{recovery_head}\n  Every long command writes a durable run journal under the cache and can be\n  resumed after a crash, OOM kill or Ctrl-C without redoing finished chunks:\n    --resume              resume the newest unfinished run of this command\n    --resume=<id>         resume a specific run\n    --state PATH          keep the journal somewhere else\n    --fresh               start a new run even if one is unfinished\n    --no-state            disable journals for this call\n  It refuses to mix different input/options into one run. List saved runs with\n  logic-audio runs; inspect one with logic-audio runs show <id>.\n\n{limits_head}\n  --threads N           native graph threads (0 = engine default)\n  --memory MB           engine memory budget (admission + low-memory mode)\n  --gpu auto|off|on     use an installed ONNX Runtime GPU provider, or fail\n  --timeout SEC         whole-run deadline\n  --nice N              process priority 0..19\n  --retries N           extra attempts after a transient engine/OOM failure\n  --max-chunks N        refuse runaway plans\n  --min-free-mb N       RAM safety floor (default 64)\n  --max-output-mb N     refuse oversized output\n\n{global_head}\n  --json, -j     JSON output (schema: {{ok, command, data}})\n  --quiet, -q    No human output\n  --dry-run      Plan only, synthesize nothing\n  --verbose      Per-segment details\n\n{voice_head}\n  Presets: {presets}\n  Markup:  [pause 500] [rate 0.9] [pitch -2] [volume -3] [voice name]\n           [preset whisper] plus practical SSML (<break>, <prosody>, <voice>…)\n  Subtitles: --srt / --vtt / --words for agent-aligned captions.\n\n  Run logic-audio help say for every option.\n  Voices live in: {dirs_text}\n",
+        "{banner}\n\n  Studio-grade text-to-speech for AI agents and the terminal.\n  Local neural voices through Logic Audio's own ONNX runner: Kokoro-82M and\n  Piper/VITS, with eSpeak as a fallback and cloud voices when you want them.\n  Every utterance is cleaned, de-essed, EQ'd, compressed and loudness-mastered.\n\n{commands}\n{cmdtable}\n\n{examples_head}\n  logic-audio say \"Welcome to Logic Audio.\" -o hello.wav\n  echo \"A long article…\" | logic-audio say -o article.mp3 --preset audiobook --srt\n  logic-audio say \"One.[pause 600] Two.\" --voice en_US-lessac-medium --words\n  logic-audio script story.txt -o story.wav --cast alice=en_US-amy-medium\n  logic-audio voices --install kokoro\n  logic-audio voices --install en_US-lessac-medium\n  logic-audio master raw.wav -o clean.wav --lufs -16 --denoise\n  logic-audio say --file book.md -o book.wav --resume\n  logic-audio runs\n\n{recovery_head}\n  Every long command writes a durable run journal under the cache and can be\n  resumed after a crash, OOM kill or Ctrl-C without redoing finished chunks:\n    --resume              resume the newest unfinished run of this command\n    --resume=<id>         resume a specific run\n    --state PATH          keep the journal somewhere else\n    --fresh               start a new run even if one is unfinished\n    --no-state            disable journals for this call\n  It refuses to mix different input/options into one run. List saved runs with\n  logic-audio runs; inspect one with logic-audio runs show <id>.\n\n{limits_head}\n  --threads N           native graph threads (0 = engine default)\n  --memory MB           engine memory budget (admission + low-memory mode)\n  --gpu auto|off|on     use an installed ONNX Runtime GPU provider, or fail\n  --timeout SEC         whole-run deadline\n  --nice N              process priority 0..19
+  --cores all|big|little pin the process to a core class
+  --thermal auto|off    cap threads when the CPU/SOC is hot\n  --retries N           extra attempts after a transient engine/OOM failure\n  --max-chunks N        refuse runaway plans\n  --min-free-mb N       RAM safety floor (default 64)\n  --max-output-mb N     refuse oversized output\n\n{global_head}\n  --json, -j     JSON output (schema: {{ok, command, data}})\n  --quiet, -q    No human output\n  --dry-run      Plan only, synthesize nothing\n  --verbose      Per-segment details\n\n{voice_head}\n  Presets: {presets}\n  Markup:  [pause 500] [rate 0.9] [pitch -2] [volume -3] [voice name]\n           [preset whisper] plus practical SSML (<break>, <prosody>, <voice>…)\n  Subtitles: --srt / --vtt / --words for agent-aligned captions.\n\n  Run logic-audio help say for every option.\n  Voices live in: {dirs_text}\n",
         banner = ui::BANNER,
         commands = ui::heading(colors, "Commands"),
         cmdtable = ui::table(colors, &["command", "what it does"], &rows, "  "),
@@ -3108,6 +3164,8 @@ fn help_topic(c: Colors, topic: &str) -> Option<String> {
                 help_row("--timeout SEC", "0", "Whole-run deadline"),
                 help_row("--engine-timeout SEC", "engine", "Per-engine-call deadline"),
                 help_row("--nice N", "0", "Lower process priority (0..19)"),
+                help_row("--cores all|big|little", "all", "Pin the process to big or little cores"),
+                help_row("--thermal auto|off", "auto", "Cap threads when CPU/SOC zones are hot"),
                 help_row("--retries N", "1", "Extra attempts after a transient failure"),
                 help_row("--max-chunks N", "4000", "Refuse plans longer than this"),
                 help_row("--min-free-mb N", "64", "RAM safety floor"),
@@ -3136,7 +3194,9 @@ fn help_topic(c: Colors, topic: &str) -> Option<String> {
         ),
         "master" => format!(
             "{banner}\n\n{title}\n  Apply the same studio chain to any recording: cleanup, de-ess, EQ,\n  compression, EBU R128 loudness, limiter, export.\n\n{options}\n  -o, --out PATH         Output (default: <name>.mastered.wav)\n  -f, --format FMT       wav, mp3, ogg, opus, flac\n  --lufs N               Target loudness (default -16)\n  --true-peak N          Ceiling (default -1.5 dBTP)\n  --denoise              FFT denoise\n  --no-deess             Disable de-esser\n  --no-normalize         Skip loudness normalization\n  --room SIZE            Ambience: none, small, medium, large\n  --fade-in SEC          Fade in\n  --fade-out SEC         Fade out\n  --trim-silence         Trim leading/trailing silence\n  --concat               Join several inputs before mastering\n  --gap MS               Silence between concatenated inputs\n  --highpass HZ          Default 75\n  --lowpass HZ           Default off\n  --presence DB          Presence EQ around 3 kHz\n  --bass DB              Warmth around 180 Hz\n  --comp 0..1            Compression amount\n  --sample-rate HZ       Output sample rate
-  --qa                   Fail if the PCM audit finds clipping/silence/NaN\n\n{examples}\n  logic-audio master take.wav -o clean.wav --lufs -16 --denoise\n  logic-audio master a.wav b.wav --concat --gap 400 -o joined.wav",
+  --qa                   Fail if the PCM audit finds clipping/silence/NaN
+  --cores all|big|little Pin the process to a core class
+  --thermal auto|off     Cap threads when CPU/SOC zones are hot\n\n{examples}\n  logic-audio master take.wav -o clean.wav --lufs -16 --denoise\n  logic-audio master a.wav b.wav --concat --gap 400 -o joined.wav",
             banner = banner,
             title = ui::heading(c, "logic-audio master <file>"),
             options = ui::heading(c, "Options"),

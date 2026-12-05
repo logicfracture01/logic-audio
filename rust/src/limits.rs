@@ -24,6 +24,9 @@ pub struct Limits {
     pub max_chunks: i64,
     pub min_free_disk_mb: i64,
     pub max_output_mb: i64,
+    pub cores: String,
+    pub thermal: String,
+    pub thermal_cap: i64,
 }
 
 impl Default for Limits {
@@ -44,6 +47,9 @@ impl Default for Limits {
             max_chunks: 4000,
             min_free_disk_mb: 200,
             max_output_mb: 0,
+            cores: "all".into(),
+            thermal: "auto".into(),
+            thermal_cap: 0,
         }
     }
 }
@@ -104,6 +110,43 @@ pub fn resolve_limits(opts: &HashMap<String, String>, config: &Value) -> Result<
             .map(|v| v.round() as i64)
             .unwrap_or_else(|| get_num("gpuDevice", 0.0) as i64)
     };
+    let cores = opts
+        .get("cores")
+        .cloned()
+        .or_else(|| std::env::var("LOGIC_AUDIO_CORES").ok())
+        .unwrap_or_else(|| {
+            base.get("cores")
+                .and_then(|v| v.as_str())
+                .unwrap_or("all")
+                .to_string()
+        })
+        .to_lowercase();
+    let thermal = opts
+        .get("thermal")
+        .cloned()
+        .or_else(|| std::env::var("LOGIC_AUDIO_THERMAL").ok())
+        .unwrap_or_else(|| {
+            base.get("thermal")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto")
+                .to_string()
+        })
+        .to_lowercase();
+    if !["all", "big", "little"].contains(&cores.as_str()) {
+        return fail(
+            "E_USAGE",
+            format!("--cores must be all, big or little, got \"{cores}\""),
+            "",
+        );
+    }
+    if !["auto", "off"].contains(&thermal.as_str()) {
+        return fail(
+            "E_USAGE",
+            format!("--thermal must be auto or off, got \"{thermal}\""),
+            "",
+        );
+    }
+    let thermal_cap = if thermal == "off" { 0 } else { thermal_thread_cap() };
     if !["auto", "off", "on", "cpu"].contains(&gpu.as_str()) {
         return fail("E_USAGE", format!("--gpu must be auto, off or on, got \"{gpu}\""), "");
     }
@@ -152,6 +195,9 @@ pub fn resolve_limits(opts: &HashMap<String, String>, config: &Value) -> Result<
         max_chunks,
         min_free_disk_mb,
         max_output_mb,
+        cores,
+        thermal,
+        thermal_cap,
     })
 }
 
@@ -160,6 +206,256 @@ pub fn cpu_count() -> usize {
         .map(|n| n.get())
         .unwrap_or(1)
         .max(1)
+}
+
+fn read_num(path: String) -> Option<i64> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+}
+
+/// Online CPUs with their maximum frequency, so callers can tell big cores
+/// from little cores without trusting the kernel's CPU numbering order.
+pub fn cpu_topology() -> Value {
+    let mut cpus: Vec<(usize, i64)> = Vec::new();
+    for id in 0..64usize {
+        let dir = format!("/sys/devices/system/cpu/cpu{id}");
+        if !Path::new(&dir).exists() {
+            continue;
+        }
+        let khz = read_num(format!("{dir}/cpufreq/cpuinfo_max_freq")).unwrap_or(0);
+        cpus.push((id, khz));
+    }
+    if cpus.is_empty() {
+        for id in 0..cpu_count() {
+            cpus.push((id, 0));
+        }
+    }
+    let max_khz = cpus.iter().map(|(_, k)| *k).max().unwrap_or(0);
+    // Without cpufreq data, treat every core as equally capable.
+    let is_big = |khz: i64| max_khz > 0 && (khz as f64) >= (max_khz as f64) * 0.9;
+    let big: Vec<Value> = cpus
+        .iter()
+        .filter(|(_, k)| is_big(*k))
+        .map(|(id, _)| json::n(*id as f64))
+        .collect();
+    let little: Vec<Value> = cpus
+        .iter()
+        .filter(|(_, k)| !is_big(*k))
+        .map(|(id, _)| json::n(*id as f64))
+        .collect();
+    let list: Vec<Value> = cpus
+        .iter()
+        .map(|(id, khz)| {
+            json::o(vec![
+                ("id", json::n(*id as f64)),
+                (
+                    "maxFreqMHz",
+                    if *khz > 0 {
+                        json::n((*khz as f64 / 1000.0).round())
+                    } else {
+                        Value::Null
+                    },
+                ),
+                (
+                    "class",
+                    json::s(if max_khz == 0 {
+                        "uniform"
+                    } else if is_big(*khz) {
+                        "big"
+                    } else {
+                        "little"
+                    }),
+                ),
+            ])
+        })
+        .collect();
+    json::o(vec![
+        ("count", json::n(cpus.len() as f64)),
+        (
+            "maxFreqMHz",
+            if max_khz > 0 {
+                json::n((max_khz as f64 / 1000.0).round())
+            } else {
+                Value::Null
+            },
+        ),
+        ("big", json::a(big)),
+        ("little", json::a(little)),
+        ("cpus", json::a(list)),
+    ])
+}
+
+fn cpu_temp_is_relevant(kind: &str) -> bool {
+    let k = kind.to_lowercase();
+    k.contains("cpu") || k.contains("soc") || k.contains("tsap") || k.contains("gpu")
+}
+
+/// Hottest CPU/SOC thermal zone and the thread cap it implies.
+pub fn thermal_snapshot() -> Value {
+    let mut hottest: Option<(f64, String)> = None;
+    let mut zones: Vec<Value> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/sys/class/thermal") {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("thermal_zone") {
+                continue;
+            }
+            let dir = entry.path();
+            let kind = std::fs::read_to_string(dir.join("type"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let Some(raw) = read_num(dir.join("temp").to_string_lossy().to_string()) else {
+                continue;
+            };
+            let celsius = raw as f64 / 1000.0;
+            // Many MediaTek zones report -127 C when a sensor is absent.
+            if celsius <= 0.0 || celsius > 150.0 {
+                continue;
+            }
+            if cpu_temp_is_relevant(&kind) {
+                zones.push(json::o(vec![
+                    ("zone", json::s(&name)),
+                    ("type", json::s(&kind)),
+                    ("celsius", json::n((celsius * 10.0).round() / 10.0)),
+                ]));
+                if hottest.as_ref().map(|(t, _)| celsius > *t).unwrap_or(true) {
+                    hottest = Some((celsius, kind));
+                }
+            }
+        }
+    }
+    let (max_c, zone) = hottest
+        .map(|(t, z)| (Some(t), Some(z)))
+        .unwrap_or((None, None));
+    let cap = thermal_cap_for(max_c.unwrap_or(0.0));
+    json::o(vec![
+        (
+            "maxC",
+            max_c.map(|t| json::n((t * 10.0).round() / 10.0)).unwrap_or(Value::Null),
+        ),
+        ("zone", zone.map(json::s).unwrap_or(Value::Null)),
+        ("threadCap", json::n(cap as f64)),
+        ("throttled", json::b(cap > 0)),
+        ("zones", json::a(zones)),
+    ])
+}
+
+fn thermal_cap_for(celsius: f64) -> i64 {
+    if celsius <= 0.0 {
+        return 0;
+    }
+    let cores = cpu_count() as i64;
+    if celsius >= 85.0 {
+        1
+    } else if celsius >= 75.0 {
+        (cores / 4).max(1)
+    } else if celsius >= 68.0 {
+        (cores / 2).max(1)
+    } else {
+        0
+    }
+}
+
+pub fn thermal_thread_cap() -> i64 {
+    // Avoid a full JSON build on every resolve; read the hot zones directly.
+    let mut hottest = 0.0f64;
+    if let Ok(rd) = std::fs::read_dir("/sys/class/thermal") {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("thermal_zone") {
+                continue;
+            }
+            let kind = std::fs::read_to_string(entry.path().join("type"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if !cpu_temp_is_relevant(&kind) {
+                continue;
+            }
+            let Some(raw) = read_num(entry.path().join("temp").to_string_lossy().to_string()) else {
+                continue;
+            };
+            let celsius = raw as f64 / 1000.0;
+            if celsius > hottest && celsius <= 150.0 {
+                hottest = celsius;
+            }
+        }
+    }
+    thermal_cap_for(hottest)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn set_cpu_affinity(ids: &[usize]) -> bool {
+    #[repr(C)]
+    struct CpuSet {
+        bits: [u64; 16],
+    }
+    extern "C" {
+        fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const CpuSet) -> i32;
+    }
+    let mut set: CpuSet = unsafe { std::mem::zeroed() };
+    for &id in ids {
+        if id < 1024 {
+            set.bits[id / 64] |= 1u64 << (id % 64);
+        }
+    }
+    let rc = unsafe { sched_setaffinity(0, std::mem::size_of::<CpuSet>(), &set) };
+    if rc != 0 && std::env::var("LOGIC_AUDIO_DEBUG").is_ok() {
+        eprintln!(
+            "sched_setaffinity failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    rc == 0
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn set_cpu_affinity(_ids: &[usize]) -> bool {
+    false
+}
+
+/// Pin the process (and threads it creates later) to the requested core class.
+/// `all` is a no-op.
+pub fn apply_cpu_affinity(mode: &str) -> Result<Value> {
+    let topo = cpu_topology();
+    let ids: Vec<usize> = topo
+        .get(if mode == "big" { "big" } else { "little" })
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_f64().map(|n| n as usize))
+                .collect()
+        })
+        .unwrap_or_default();
+    if mode == "all" {
+        return Ok(json::o(vec![
+            ("mode", json::s(mode)),
+            ("applied", json::b(false)),
+            ("cpus", Value::Null),
+        ]));
+    }
+    if ids.is_empty() {
+        return fail(
+            "E_USAGE",
+            format!("no {mode} cores were detected on this CPU"),
+            "use --cores all",
+        );
+    }
+    if !set_cpu_affinity(&ids) {
+        return fail(
+            "E_RESOURCE",
+            format!("could not pin the process to {} cores", ids.len()),
+            "drop --cores or run without CPU affinity restrictions",
+        );
+    }
+    Ok(json::o(vec![
+        ("mode", json::s(mode)),
+        ("applied", json::b(true)),
+        (
+            "cpus",
+            json::a(ids.iter().map(|id| json::n(*id as f64)).collect()),
+        ),
+    ]))
 }
 
 pub fn effective_threads(limits: &Limits, engine: &str, configured: Option<i64>) -> i64 {
@@ -171,6 +467,9 @@ pub fn effective_threads(limits: &Limits, engine: &str, configured: Option<i64>)
     }
     let headroom = if cores > 2 { cores - 1 } else { cores };
     n = n.min(headroom);
+    if limits.thermal_cap > 0 {
+        n = n.min(limits.thermal_cap);
+    }
     n.max(1)
 }
 
@@ -354,6 +653,8 @@ pub fn system_snapshot() -> Value {
                     .unwrap_or(Value::Null),
             )]),
         ),
+        ("topology", cpu_topology()),
+        ("thermal", thermal_snapshot()),
     ])
 }
 
@@ -549,6 +850,9 @@ pub fn limits_base(limits: &Limits) -> Value {
         ("maxChunks", json::n(limits.max_chunks as f64)),
         ("minFreeDiskMB", json::n(limits.min_free_disk_mb as f64)),
         ("maxOutputMB", json::n(limits.max_output_mb as f64)),
+        ("cores", json::s(&limits.cores)),
+        ("thermal", json::s(&limits.thermal)),
+        ("thermalCap", json::n(limits.thermal_cap as f64)),
     ])
 }
 
@@ -580,6 +884,8 @@ pub fn limits_summary(limits: &Limits, config: &Value) -> Value {
                 json::b(gpu.get("available").and_then(|v| v.as_bool()).unwrap_or(false)),
             ),
             ("gpuRequested", json::s(&limits.gpu)),
+            ("cores", json::s(&limits.cores)),
+            ("thermalCap", json::n(limits.thermal_cap as f64)),
         ]),
     );
     out.set("system", system_snapshot());
@@ -611,4 +917,42 @@ where
 pub fn round_limits(limits: &Limits) -> Value {
     let _ = clamp(0.0, 0.0, 1.0);
     limits_summary(limits, &json::o(vec![]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topology_partitions_every_core() {
+        let topo = cpu_topology();
+        let count = topo.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
+        let big = topo.get("big").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+        let little = topo.get("little").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+        assert!(count >= 1);
+        assert_eq!(big + little, count as usize);
+    }
+
+    #[test]
+    fn thermal_caps_step_down() {
+        let cores = cpu_count() as i64;
+        assert_eq!(thermal_cap_for(60.0), 0);
+        assert_eq!(thermal_cap_for(69.0), (cores / 2).max(1));
+        assert_eq!(thermal_cap_for(76.0), (cores / 4).max(1));
+        assert_eq!(thermal_cap_for(86.0), 1);
+    }
+
+    #[test]
+    fn cores_and_thermal_are_validated() {
+        let mut opts = HashMap::new();
+        opts.insert("cores".to_string(), "big".to_string());
+        opts.insert("thermal".to_string(), "off".to_string());
+        let limits = resolve_limits(&opts, &json::o(vec![])).unwrap();
+        assert_eq!(limits.cores, "big");
+        assert_eq!(limits.thermal_cap, 0);
+
+        let mut bad = HashMap::new();
+        bad.insert("cores".to_string(), "medium".to_string());
+        assert_eq!(resolve_limits(&bad, &json::o(vec![])).unwrap_err().code, "E_USAGE");
+    }
 }

@@ -43,13 +43,13 @@ Three constraints need explicit decisions:
 | # | Feature | Status | Notes |
 |---|---|---|---|
 | 1 | mmap ONNX loader | RESEARCH | ORT C API loads by path; weight mmap is internal. Measure page-cache RSS first. |
-| 2 | big.LITTLE core pinning | NEW | Read cpu capacities; pin process/session threads. |
+| 2 | big.LITTLE core pinning | DONE | `--cores all|big|little` reads cpufreq topology and pins via `sched_setaffinity`; `doctor` reports the split. |
 | 3 | Zero-allocation PCM ring buffer | NEW | Requires the native DSP chain first. |
-| 4 | Auto INT8/Q8F16/FP16 selector | NEW | Choose by `/proc/meminfo` and model presence. |
+| 4 | Auto INT8/Q8F16/FP16 selector | DONE | Kokoro now defaults to INT8; `kokoro.precision` selects fp16/fp32 explicitly. |
 | 5 | Warm `serve` daemon | NEW | Unix socket / local TCP, keep session resident. |
 | 6 | Disk-backed chunk LRU cache | DONE | Cache key needs `seed` once seeding exists. |
 | 7 | Idle memory trim | NEW | `malloc_trim` via libc FFI. |
-| 8 | Thermal-aware throttle | NEW | Read thermal zones, lower threads gracefully. |
+| 8 | Thermal-aware throttle | DONE | `--thermal auto|off`; 68/75/85 °C cap threads to 1/2, 1/4 and 1; `doctor` shows the sensor. |
 | 9 | Deterministic `--seed` | NEW | Seed pause jitter, room tone, dither. |
 | 10 | EP fallback probe (NNAPI/XNNPACK) | RESEARCH | Depends on the Termux ORT build. |
 
@@ -205,6 +205,11 @@ on NaN/Inf/clipping. `cargo test` green.
 ### Phase 1 — low-RAM engine and streaming
 
 Items: 1–8, 10.
+
+Landed so far (Phase 1a): big.LITTLE pinning (2), automatic INT8 selection (4)
+and thermal-aware thread capping (8), plus `doctor`/`bench` reporting for all
+three. Remaining: measured peak RSS, streaming PCM ring buffer (3), idle trim
+(7), `serve` (5), then the research-gated mmap (1) and EP probe (10).
 
 Acceptance: measured peak RSS on the target phone, a streaming PCM path that
 does not hold a full track, thermal slowdown, and `serve` with a resident

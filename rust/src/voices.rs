@@ -324,30 +324,33 @@ pub fn discover_kokoro(config: &Value) -> Vec<Voice> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
+    // Default to the INT8 graph. Higher precision is opt-in via
+    // kokoro.precision = "fp16" | "fp32" (or an exact kokoro.model name).
+    // This keeps the phone class target and the 350 MB RSS goal honest.
+    let precision = config
+        .get("kokoro")
+        .and_then(|v| v.get("precision"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_lowercase())
+        .unwrap_or_else(|| "int8".into());
     let rank = |file: &Path| -> i32 {
         let name = file.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
         if !preferred.is_empty() && name == preferred {
             return -1;
         }
-        if name == "model.onnx" {
-            return 0;
+        let full = name == "model.onnx" || (name.contains("fp32") && !name.contains("quant"));
+        let half = name.contains("fp16") && !name.contains("q8") && !name.contains("uint8") && !name.contains("quant");
+        let q8 = name.contains("q8f16");
+        let u8 = name.contains("uint8f16");
+        let quant = name.contains("quant") || name.contains("uint8");
+        let q4 = name.contains("q4");
+        if precision == "fp32" {
+            if full { 0 } else if half { 1 } else if q8 { 2 } else if u8 { 3 } else if quant { 4 } else if q4 { 5 } else { 6 }
+        } else if precision == "fp16" {
+            if half { 0 } else if q8 { 1 } else if full { 2 } else if u8 { 3 } else if quant { 4 } else if q4 { 5 } else { 6 }
+        } else {
+            if q8 { 0 } else if u8 { 1 } else if quant { 2 } else if full { 3 } else if half { 4 } else if q4 { 5 } else { 6 }
         }
-        if name.contains("fp16") && !name.contains("q8") && !name.contains("uint8") && !name.contains("quant") {
-            return 1;
-        }
-        if name.contains("q8f16") {
-            return 2;
-        }
-        if name.contains("uint8f16") {
-            return 3;
-        }
-        if name.contains("quant") || name.contains("uint8") {
-            return 4;
-        }
-        if name.contains("q4") {
-            return 5;
-        }
-        2
     };
     let mut best: Vec<Voice> = Vec::new();
     for voice in found {
