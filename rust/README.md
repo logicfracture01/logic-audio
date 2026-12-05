@@ -93,9 +93,11 @@ Measured on the target Realme C20 class phone with Kokoro INT8 (`am_michael`,
 
 Both are well inside the 350 MB target. `--thermal auto` halves the threads at
 68 °C, quarters them at 75 °C and drops to one at 85 °C. `doctor` prints the
-hottest CPU/SOC zone and the current cap. Allocator pages are returned to the
-kernel after every native session (`mallopt(M_PURGE)` on bionic,
-`malloc_trim` on glibc), so long chunked renders do not accumulate arena slack.
+hottest CPU/SOC zone and the current cap. A run keeps one ONNX session warm for
+all of its chunks, so the 92 MB Kokoro graph is loaded once rather than per
+sub-chunk. Allocator pages are returned to the kernel after every native run
+(`mallopt(M_PURGE)` on bionic, `malloc_trim` on glibc), so long chunked renders
+do not accumulate arena slack.
 
 `bench` accepts the same flags as `say`, disables the cache by default so an
 earlier render cannot shorten the sample, and renders to a temporary directory

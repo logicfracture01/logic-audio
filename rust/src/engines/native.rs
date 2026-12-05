@@ -10,11 +10,11 @@ use crate::json::{self, Value};
 use crate::util::{
     ensure_dir, fail, file_size, random_hex, safe_unlink, Result,
 };
+use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
 const KOKORO_LIMIT: usize = 500;
 const ORT_API_VERSION: u32 = 32;
 
@@ -805,94 +805,183 @@ pub fn synth_kokoro(req: &SynthRequest) -> Result<()> {
             let n = model.file_name().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
             n.contains("fp16") || n.contains("fp32") || n == "model.onnx" || n.contains("uint8f16") || n.contains("q8f16")
         };
-    if groups.len() == 1 {
-        synthesize_kokoro_group(&ort_loc, &model, &style, &groups[0], sample_rate, threads, low_memory, req.out_file)?;
-    } else {
-        let mut files = Vec::new();
-        for (index, ids) in groups.iter().enumerate() {
-            let file = req.work_dir.join(format!("kokoro-part-{index}.wav"));
-            synthesize_kokoro_group(&ort_loc, &model, &style, ids, sample_rate, threads, low_memory, &file)?;
-            files.push(file);
+    let style_bytes = fs::read(&style)
+        .map_err(|e| crate::util::io_err(&format!("cannot read style {}", style.display()), e))?;
+    // One warm ONNX session per run: loading the 92 MB Kokoro graph for every
+    // sub-chunk used to dominate long renders and multiply peak RSS.
+    with_kokoro_session(&ort_loc, &model, threads, low_memory, |session| {
+        if groups.len() == 1 {
+            session.synthesize(&style_bytes, &groups[0], sample_rate, req.out_file)?;
+        } else {
+            let mut files = Vec::new();
+            for (index, ids) in groups.iter().enumerate() {
+                let file = req.work_dir.join(format!("kokoro-part-{index}.wav"));
+                session.synthesize(&style_bytes, ids, sample_rate, &file)?;
+                files.push(file);
+            }
+            crate::audio::concat_wavs(&files, req.out_file, sample_rate)?;
+            for f in files {
+                safe_unlink(f);
+            }
         }
-        crate::audio::concat_wavs(&files, req.out_file, sample_rate)?;
-        for f in files {
-            safe_unlink(f);
-        }
-    }
+        Ok(())
+    })?;
     if file_size(req.out_file) == 0 {
         return fail("E_ENGINE", "native engine produced no audio", "");
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn synthesize_kokoro_group(
-    ort_loc: &OrtLocation,
-    model: &Path,
-    style: &Path,
-    ids: &[i64],
-    sample_rate: f64,
+struct KokoroSession {
+    api: OrtApi,
+    env: *mut c_void,
+    opts: *mut c_void,
+    session: *mut c_void,
+}
+
+struct CachedKokoro {
+    model: PathBuf,
     threads: i64,
     low_memory: bool,
-    out_file: &Path,
-) -> Result<()> {
-    if ids.len() <= 2 {
-        return fail("E_ENGINE", "no speakable phonemes were produced", "try different text or a different voice");
-    }
-    let style_bytes = fs::read(style)
-        .map_err(|e| crate::util::io_err(&format!("cannot read style {}", style.display()), e))?;
-    let count = style_bytes.len() / 4;
-    if count < 256 {
-        return fail("E_ENGINE", "style file is too small", "");
-    }
-    let rows = count / 256;
-    let mut row = (ids.len().saturating_sub(2)).min(rows.saturating_sub(1));
-    if row >= rows {
-        row = rows.saturating_sub(1);
-    }
-    let offset = row * 256 * 4;
-    let mut style_vec: Vec<f32> = style_bytes[offset..offset + 256 * 4]
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect();
-    let mut speed_vec = vec![1.0f32];
+    session: KokoroSession,
+}
 
-    let api = OrtApi::open(ort_loc)?;
-    unsafe {
+std::thread_local! {
+    static KOKORO_CACHE: RefCell<Option<CachedKokoro>> = const { RefCell::new(None) };
+}
+
+/// Reuse one ONNX session for every chunk rendered on this thread, reloading
+/// only when the model or its thread/memory settings change.
+fn with_kokoro_session<T>(
+    ort_loc: &OrtLocation,
+    model: &Path,
+    threads: i64,
+    low_memory: bool,
+    run: impl FnOnce(&KokoroSession) -> Result<T>,
+) -> Result<T> {
+    KOKORO_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let reusable = slot
+            .as_ref()
+            .map(|c| c.model == model && c.threads == threads && c.low_memory == low_memory)
+            .unwrap_or(false);
+        if !reusable {
+            // Drop the previous graph first; its Drop purges allocator pages.
+            *slot = None;
+            let session = KokoroSession::open(ort_loc, model, threads, low_memory)?;
+            *slot = Some(CachedKokoro {
+                model: model.to_path_buf(),
+                threads,
+                low_memory,
+                session,
+            });
+        }
+        let cached = slot.as_ref().expect("kokoro session is cached");
+        run(&cached.session)
+    })
+}
+
+impl KokoroSession {
+    fn open(
+        ort_loc: &OrtLocation,
+        model: &Path,
+        threads: i64,
+        low_memory: bool,
+    ) -> Result<Self> {
+        let api = OrtApi::open(ort_loc)?;
         let env = api.create_env()?;
-        let opts = api.create_session_options(threads, low_memory)?;
-        let session = api.create_session(env, model, opts)?;
-        let mut input: Vec<i64> = ids.to_vec();
-        let mem = api.cpu_memory()?;
-        let v_input = api.tensor_i64(mem, &mut input, &[1, ids.len() as i64])?;
-        let v_style = api.tensor_f32(mem, &mut style_vec, &[1, 256])?;
-        let v_speed = api.tensor_f32(mem, &mut speed_vec, &[1])?;
-        let names = vec![
-            CString::new("input_ids").unwrap(),
-            CString::new("style").unwrap(),
-            CString::new("speed").unwrap(),
-        ];
-        let alloc = api.allocator()?;
-        let out_name = api.output_name(session, alloc)?;
-        let output = api.run(session, &names, &[v_input, v_style, v_speed], &out_name)?;
-        let samples = api.output_samples(output)?;
-        write_wav(out_file, &samples, sample_rate as u32, 80, 100)?;
-        let release_value: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(api.slot(FP_RELEASE_VALUE));
-        release_value(output);
-        release_value(v_input);
-        release_value(v_style);
-        release_value(v_speed);
-        let release_mem: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(api.slot(FP_RELEASE_MEMORY_INFO));
-        release_mem(mem);
-        let release_session: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(api.slot(FP_RELEASE_SESSION));
-        release_session(session);
-        let release_opts: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(api.slot(FP_RELEASE_SESSION_OPTIONS));
-        release_opts(opts);
-        let release_env: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(api.slot(FP_RELEASE_ENV));
-        release_env(env);
+        let opts = match api.create_session_options(threads, low_memory) {
+            Ok(opts) => opts,
+            Err(e) => {
+                unsafe { release_ort(&api, FP_RELEASE_ENV, env) };
+                return Err(e);
+            }
+        };
+        match api.create_session(env, model, opts) {
+            Ok(session) => Ok(KokoroSession { api, env, opts, session }),
+            Err(e) => {
+                unsafe {
+                    release_ort(&api, FP_RELEASE_SESSION_OPTIONS, opts);
+                    release_ort(&api, FP_RELEASE_ENV, env);
+                }
+                Err(e)
+            }
+        }
     }
-    trim_after_release();
-    Ok(())
+
+    fn synthesize(
+        &self,
+        style_bytes: &[u8],
+        ids: &[i64],
+        sample_rate: f64,
+        out_file: &Path,
+    ) -> Result<()> {
+        if ids.len() <= 2 {
+            return fail("E_ENGINE", "no speakable phonemes were produced", "try different text or a different voice");
+        }
+        let count = style_bytes.len() / 4;
+        if count < 256 {
+            return fail("E_ENGINE", "style file is too small", "");
+        }
+        let rows = count / 256;
+        let mut row = (ids.len().saturating_sub(2)).min(rows.saturating_sub(1));
+        if row >= rows {
+            row = rows.saturating_sub(1);
+        }
+        let offset = row * 256 * 4;
+        let mut style_vec: Vec<f32> = style_bytes[offset..offset + 256 * 4]
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        let mut speed_vec = vec![1.0f32];
+
+        let api = &self.api;
+        unsafe {
+            let mut input: Vec<i64> = ids.to_vec();
+            let mem = api.cpu_memory()?;
+            let v_input = api.tensor_i64(mem, &mut input, &[1, ids.len() as i64])?;
+            let v_style = api.tensor_f32(mem, &mut style_vec, &[1, 256])?;
+            let v_speed = api.tensor_f32(mem, &mut speed_vec, &[1])?;
+            let names = vec![
+                CString::new("input_ids").unwrap(),
+                CString::new("style").unwrap(),
+                CString::new("speed").unwrap(),
+            ];
+            let alloc = api.allocator()?;
+            let out_name = api.output_name(self.session, alloc)?;
+            let output = api.run(self.session, &names, &[v_input, v_style, v_speed], &out_name)?;
+            let samples = api.output_samples(output)?;
+            release_ort(api, FP_RELEASE_VALUE, output);
+            release_ort(api, FP_RELEASE_VALUE, v_input);
+            release_ort(api, FP_RELEASE_VALUE, v_style);
+            release_ort(api, FP_RELEASE_VALUE, v_speed);
+            release_ort(api, FP_RELEASE_MEMORY_INFO, mem);
+            write_wav(out_file, &samples, sample_rate as u32, 80, 100)?;
+        }
+        // The session stays warm, but free heap pages are handed back so a
+        // long chunked render does not creep upward between groups.
+        trim_after_release();
+        Ok(())
+    }
+}
+
+impl Drop for KokoroSession {
+    fn drop(&mut self) {
+        unsafe {
+            release_ort(&self.api, FP_RELEASE_SESSION, self.session);
+            release_ort(&self.api, FP_RELEASE_SESSION_OPTIONS, self.opts);
+            release_ort(&self.api, FP_RELEASE_ENV, self.env);
+        }
+        trim_after_release();
+    }
+}
+
+/// Call one of the ORT release functions. Kept in one place so every raw
+/// session/environment allocation is released before the library unloads.
+unsafe fn release_ort(api: &OrtApi, slot: usize, ptr: *mut c_void) {
+    let release: unsafe extern "C" fn(*mut c_void) =
+        std::mem::transmute(api.slot(slot));
+    release(ptr);
 }
 
 fn preview(text: &str) -> String {
