@@ -705,6 +705,51 @@ pub fn children_peak_rss_mb() -> f64 {
     0.0
 }
 
+/// Return free allocator pages to the kernel between chunks.
+///
+/// Android's bionic allocator purges through `mallopt(M_PURGE)`. glibc uses
+/// `malloc_trim(0)`; it is looked up at runtime so musl and older glibc
+/// builds still link, and they simply return `false`.
+#[cfg(unix)]
+pub fn trim_memory() -> bool {
+    #[cfg(target_os = "android")]
+    {
+        extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        const M_PURGE: i32 = -101;
+        return unsafe { mallopt(M_PURGE, 0) == 1 };
+    }
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    {
+        type TrimFn = unsafe extern "C" fn(usize) -> i32;
+        extern "C" {
+            fn dlsym(handle: *mut core::ffi::c_void, symbol: *const core::ffi::c_char)
+                -> *mut core::ffi::c_void;
+        }
+        unsafe {
+            let sym = dlsym(
+                std::ptr::null_mut(),
+                b"malloc_trim\0".as_ptr() as *const core::ffi::c_char,
+            );
+            if sym.is_null() {
+                return false;
+            }
+            let trim: TrimFn = std::mem::transmute(sym);
+            trim(0) == 1
+        }
+    }
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+#[cfg(not(unix))]
+pub fn trim_memory() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

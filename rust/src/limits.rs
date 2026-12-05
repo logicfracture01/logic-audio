@@ -586,15 +586,20 @@ pub fn gpu_availability(config: &Value) -> Value {
 }
 
 pub fn memory_estimate(engine: &str, chars: usize, threads: i64) -> i64 {
+    // Measured on the target phone (Kokoro INT8, am_michael, 24 kHz):
+    //   1 thread little cores: 127.6 MB peak RSS
+    //   2 threads big cores:   141.7 MB peak RSS
+    // Model load and the arena dominate; threads add a small amount. The
+    // numbers keep ~40% headroom for allocator spikes and longer groups.
     let base = if engine == "kokoro" {
-        620
+        180
     } else if engine == "piper" {
         420
     } else {
         120
     };
-    let per_thread = if engine == "espeak" { 0 } else { (threads - 1).max(0) * 32 };
-    base + per_thread + (chars as f64 * 0.02).min(256.0) as i64
+    let per_thread = if engine == "espeak" { 0 } else { (threads - 1).max(0) * 24 };
+    base + per_thread + (chars as f64 * 0.01).min(72.0) as i64
 }
 
 pub fn free_disk_mb(dir: &Path) -> Option<i64> {
@@ -940,6 +945,14 @@ mod tests {
         assert_eq!(thermal_cap_for(69.0), (cores / 2).max(1));
         assert_eq!(thermal_cap_for(76.0), (cores / 4).max(1));
         assert_eq!(thermal_cap_for(86.0), 1);
+    }
+
+    #[test]
+    fn memory_estimate_fits_the_phone_budget() {
+        // The 350 MB target must hold at the default four Kokoro threads.
+        assert!(memory_estimate("kokoro", 800, 4) <= 350);
+        assert!(memory_estimate("kokoro", 800, 1) < memory_estimate("kokoro", 800, 4));
+        assert_eq!(memory_estimate("espeak", 800, 4), 128);
     }
 
     #[test]

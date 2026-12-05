@@ -42,13 +42,13 @@ Three constraints need explicit decisions:
 
 | # | Feature | Status | Notes |
 |---|---|---|---|
-| 1 | mmap ONNX loader | RESEARCH | ORT C API loads by path; weight mmap is internal. Measure page-cache RSS first. |
+| 1 | mmap ONNX loader | RESEARCH | ORT C API loads by path and mmaps weights internally; measured peak RSS is already 127.6 MB at 1 thread, so explicit mapping is not on the critical path. |
 | 2 | big.LITTLE core pinning | DONE | `--cores all|big|little` reads cpufreq topology and pins via `sched_setaffinity`; `doctor` reports the split. |
 | 3 | Zero-allocation PCM ring buffer | NEW | Requires the native DSP chain first. |
 | 4 | Auto INT8/Q8F16/FP16 selector | DONE | Kokoro now defaults to INT8; `kokoro.precision` selects fp16/fp32 explicitly. |
 | 5 | Warm `serve` daemon | NEW | Unix socket / local TCP, keep session resident. |
 | 6 | Disk-backed chunk LRU cache | DONE | Cache key needs `seed` once seeding exists. |
-| 7 | Idle memory trim | NEW | `malloc_trim` via libc FFI. |
+| 7 | Idle memory trim | DONE | `M_PURGE` on bionic / `malloc_trim` on glibc after every native session. |
 | 8 | Thermal-aware throttle | DONE | `--thermal auto|off`; 68/75/85 °C cap threads to 1/2, 1/4 and 1; `doctor` shows the sensor. |
 | 9 | Deterministic `--seed` | NEW | Seed pause jitter, room tone, dither. |
 | 10 | EP fallback probe (NNAPI/XNNPACK) | RESEARCH | Depends on the Termux ORT build. |

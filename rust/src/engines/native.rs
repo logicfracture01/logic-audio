@@ -718,7 +718,16 @@ fn run_vits(ort_loc: &OrtLocation, model: &Path, ids: &[i64], threads: i64, low_
         let release_env: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(api.slot(FP_RELEASE_ENV));
         release_env(env);
         api.releases();
+        trim_after_release();
         Ok(samples)
+    }
+}
+
+/// Return allocator pages after a session is gone so the next chunk starts
+/// from the same low RSS instead of accumulating arena slack.
+fn trim_after_release() {
+    if crate::util::trim_memory() && std::env::var("LOGIC_AUDIO_DEBUG").is_ok() {
+        eprintln!("native: released free allocator pages");
     }
 }
 
@@ -882,6 +891,7 @@ fn synthesize_kokoro_group(
         let release_env: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(api.slot(FP_RELEASE_ENV));
         release_env(env);
     }
+    trim_after_release();
     Ok(())
 }
 

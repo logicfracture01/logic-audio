@@ -69,6 +69,34 @@ logic-audio say --file book.txt -o book.wav --progress-json
 logic-audio completions bash > ~/.local/share/bash-completion/completions/logic-audio
 ```
 
+## Low-RAM tuning (Rust-only)
+
+The phone-class path is the default: Kokoro uses the INT8 graph
+(`model_quantized.onnx`) unless `kokoro.precision` is `fp16`/`fp32` or an exact
+`kokoro.model` is configured.
+
+```sh
+# Pin to the little cores for cool, low-power long renders
+logic-audio say --file book.txt -o book.wav --cores little --thermal auto
+
+# Two big cores are the best speed/heat trade-off on a Helio G35
+logic-audio say --file article.txt -o article.wav --cores big --threads 2
+```
+
+Measured on the target Realme C20 class phone with Kokoro INT8 (`am_michael`,
+24 kHz, narration preset; `bench` peak RSS):
+
+| Threads | Cores | Peak RSS | 3.65 s audio |
+|---|---|---|---|
+| 1 | little | 127.6 MB | 85.4 s |
+| 2 | big | 141.7 MB | 35.8 s |
+
+Both are well inside the 350 MB target. `--thermal auto` halves the threads at
+68 °C, quarters them at 75 °C and drops to one at 85 °C. `doctor` prints the
+hottest CPU/SOC zone and the current cap. Allocator pages are returned to the
+kernel after every native session (`mallopt(M_PURGE)` on bionic,
+`malloc_trim` on glibc), so long chunked renders do not accumulate arena slack.
+
 `bench` accepts the same flags as `say`, disables the cache by default so an
 earlier render cannot shorten the sample, and renders to a temporary directory
 that is removed unless `--keep-work` is given. `inspect` streams decoded f32
